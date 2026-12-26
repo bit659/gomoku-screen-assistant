@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- canTakeScreenshot / canPerformGestures 默认 false，漏了对应能力会被静默拒绝 -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/acc_desc"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:notificationTimeout="100"
+    android:canRetrieveWindowContent="false"
+    android:canTakeScreenshot="true"
+    android:canPerformGestures="true"
+    android:isAccessibilityTool="true"
+    android:settingsActivity="com.gomoku.assist.MainActivity" />

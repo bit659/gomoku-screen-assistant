@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">五子棋助手</string>
+    <string name="acc_label">五子棋助手 点击服务</string>
+    <string name="acc_desc">用于在五子棋棋局上自动落子。只注入点击，不读取界面内容。</string>
+</resources>

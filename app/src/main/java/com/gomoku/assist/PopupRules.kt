@@ -1,0 +1,541 @@
+package com.gomoku.assist
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+import org.json.JSONArray
+import org.json.JSONObject
+import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfDouble
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
+import java.io.File
+import java.io.IOException
+import java.util.zip.ZipFile
+
+/**
+ * 弹窗规则包：格式和 PC 版完全一致（auto-template-maker 生成，ui.py 的 _load_rules 读）。
+ *
+ *   <包>/rule_01_xxx/{template.png, meta.json, clicks.json}
+ *   <包>/rule_02_yyy/...
+ *
+ * meta.json：rule_name、image_size [w,h]（源截图尺寸）、template_rect [x0,y0,x1,y1]、
+ *           template_size [w,h]、match_threshold（PC 默认 0.8）
+ * clicks.json：[{order,x,y}]，坐标是**源截图坐标系**，要按命中缩放比换算回当前画面。
+ *
+ * 安卓这边的差别只有三条：
+ *  ① 屏幕尺寸固定，所以不做 PC 的 0.92/1.0/1.08 三档全跑：先按「上次用的倍率」扫一趟，
+ *     漏了才补 0.94/1.06 两档（换分辨率后弹窗整体放大/缩小一圈的情况）；
+ *  ② 比对前把「截屏」和「模板」一起缩到同一个对比宽度（挡位可调），靠降分辨率省 CPU，
+ *     而不是像 PC 那样整帧全分辨率地跑模板匹配；
+ *  ③ 多了「压暗遮挡判别」：命中区被弹窗蒙层压暗就不算命中（PC 版没有，安卓这边是
+ *     因为「再来一局/切换对手」这类背景条在弹窗下面是暗的，照样能打到 0.83 被误点）。
+ */
+class PopupRule(
+    /** 规则目录名里 rule 后面的数字，越小优先级越高 */
+    val order: Int,
+    /** 规则目录名，如 rule_01_boxdar */
+    val id: String,
+    /** meta.json 里的 rule_name */
+    val name: String,
+    /** 源截图宽高（clicks 坐标的参照系） */
+    val srcW: Float,
+    val srcH: Float,
+    /** 模板在源截图里的外框左上角 */
+    val rectX0: Float,
+    val rectY0: Float,
+    /** 模板自带阈值（只作参考，实际用界面上的统一阈值） */
+    val metaThreshold: Float,
+    /** 源截图坐标系的点击序列，已按 order 升序 */
+    val clicks: List<Pair<Float, Float>>,
+    /** CV_8U 灰度模板原图 */
+    val template: Mat,
+    /** 模板自身的平均灰度 / 标准差，用来判「命中区是不是被蒙层压暗了」 */
+    val tplMean: Float,
+    val tplStd: Float,
+) {
+    val steps: Int get() = clicks.size
+
+    fun release() {
+        try {
+            template.release()
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+/** 一个导入好的规则包（规则已按 order 升序排好） */
+class PopupPack(val title: String, val rules: List<PopupRule>) {
+
+    fun release() {
+        for (r in rules) r.release()
+    }
+
+    /** 「qq-qq-dat · 6 条：1·宝箱、2·购买…」这种一行摘要 */
+    fun summary(): String {
+        val list = rules.joinToString("、") { "${it.order}·${it.name}" }
+        return "$title · ${rules.size} 条：$list"
+    }
+}
+
+object PopupRules {
+
+    /** zip 解压后的私有目录用这个前缀存在 prefs 里 */
+    const val FILE_PREFIX = "file:"
+
+    private val IMG_EXT = Regex(".*\\.(png|jpg|jpeg|bmp|webp)$", RegexOption.IGNORE_CASE)
+    private val ORDER_RE = Regex("""(?i)rule[\s_\-]*(\d+)""")
+
+    /** spec = SAF tree uri，或者 "file:<绝对路径>"（zip 解压目录） */
+    fun load(ctx: Context, spec: String): PopupPack {
+        val sources = when {
+            spec.startsWith(FILE_PREFIX) -> scanDir(File(spec.removePrefix(FILE_PREFIX)))
+            else -> scanTree(ctx, Uri.parse(spec))
+        }
+        val rules = ArrayList<PopupRule>()
+        for (s in sources) {
+            val r = build(s) ?: continue
+            rules.add(r)
+        }
+        rules.sortWith(compareBy({ it.order }, { it.id }))
+        if (rules.isEmpty()) throw IOException("规则包里没有可用规则（要 ruleNN 目录 + template.png/meta.json/clicks.json）")
+        return PopupPack(titleOf(ctx, spec), rules)
+    }
+
+    // ---------------- 目录扫描 ----------------
+
+    /** 一个规则目录的读取口（文件系统 / SAF 两种来源共用） */
+    private class RuleSource(
+        val id: String,
+        val list: () -> List<String>,
+        val read: (String) -> ByteArray?,
+    )
+
+    /** 最多往下找两层：用户可能选包目录（子目录是 ruleXX），也可能直接选了某个 ruleXX */
+    private fun scanDir(root: File): List<RuleSource> {
+        val out = ArrayList<RuleSource>()
+        fun walk(d: File, depth: Int) {
+            if (isRuleDir(d.listFiles()?.map { it.name } ?: emptyList())) {
+                out.add(dirSource(d))
+                return
+            }
+            if (depth >= 2) return
+            d.listFiles()?.filter { it.isDirectory }?.forEach { walk(it, depth + 1) }
+        }
+        walk(root, 0)
+        return out
+    }
+
+    private fun dirSource(d: File) = RuleSource(
+        d.name,
+        { d.list()?.toList() ?: emptyList() },
+        { name ->
+            val f = File(d, name)
+            if (f.isFile) runCatching { f.readBytes() }.getOrNull() else null
+        }
+    )
+
+    private fun scanTree(ctx: Context, uri: Uri): List<RuleSource> {
+        val root = DocumentFile.fromTreeUri(ctx, uri) ?: throw IOException("无法打开所选文件夹")
+        val out = ArrayList<RuleSource>()
+        fun walk(d: DocumentFile, depth: Int) {
+            val kids = runCatching { d.listFiles().toList() }.getOrNull() ?: emptyList()
+            if (isRuleDir(kids.mapNotNull { it.name })) {
+                out.add(treeSource(ctx, d))
+                return
+            }
+            if (depth >= 2) return
+            for (k in kids) if (k.isDirectory) walk(k, depth + 1)
+        }
+        walk(root, 0)
+        return out
+    }
+
+    private fun treeSource(ctx: Context, d: DocumentFile): RuleSource {
+        val kids = runCatching { d.listFiles().toList() }.getOrNull() ?: emptyList()
+        return RuleSource(
+            d.name ?: "rule",
+            { kids.mapNotNull { it.name } },
+            { name ->
+                val f = kids.firstOrNull { it.name == name && it.isFile } ?: return@RuleSource null
+                runCatching {
+                    ctx.contentResolver.openInputStream(f.uri)?.use { it.readBytes() }
+                }.getOrNull()
+            }
+        )
+    }
+
+    private fun isRuleDir(names: List<String>): Boolean {
+        if (!names.any { it == "meta.json" }) return false
+        if (!names.any { it == "clicks.json" }) return false
+        return names.any { IMG_EXT.matches(it) }
+    }
+
+    // ---------------- 单条规则 ----------------
+
+    private fun build(src: RuleSource): PopupRule? {
+        if (!Cv.ok) return null
+        val metaText = src.read("meta.json")?.toString(Charsets.UTF_8) ?: return null
+        val clicksText = src.read("clicks.json")?.toString(Charsets.UTF_8) ?: return null
+        val meta = runCatching { JSONObject(metaText) }.getOrNull() ?: return null
+
+        val imgName = src.list().firstOrNull { it == "template.png" }
+            ?: src.list().firstOrNull { IMG_EXT.matches(it) }
+            ?: return null
+        val bytes = src.read(imgName) ?: return null
+        val bmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() ?: return null
+        val template = try {
+            val rgba = Mat()
+            Utils.bitmapToMat(bmp, rgba)
+            val g8 = Mat()
+            Imgproc.cvtColor(rgba, g8, Imgproc.COLOR_RGBA2GRAY)
+            rgba.release()
+            g8
+        } catch (t: Throwable) {
+            return null
+        } finally {
+            bmp.recycle()
+        }
+        if (template.empty()) {
+            template.release()
+            return null
+        }
+        // 模板的亮度基线：后面命中时要拿命中区跟它比，判断有没有被弹窗蒙层压暗
+        var tplMean = 0f
+        var tplStd = 1f
+        runCatching {
+            val m = MatOfDouble()
+            val sd = MatOfDouble()
+            Core.meanStdDev(template, m, sd)
+            val ma = m.toArray()
+            val sa = sd.toArray()
+            if (ma.isNotEmpty()) tplMean = ma[0].toFloat()
+            if (sa.isNotEmpty()) tplStd = Math.max(1f, sa[0].toFloat())
+            m.release()
+            sd.release()
+        }
+
+        val clicks = ArrayList<Pair<Float, Float>>()
+        val arr = runCatching { JSONArray(clicksText) }.getOrNull()
+        if (arr != null) {
+            val tmp = ArrayList<Triple<Int, Float, Float>>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                tmp.add(
+                    Triple(
+                        o.optInt("order", i),
+                        o.optDouble("x", 0.0).toFloat(),
+                        o.optDouble("y", 0.0).toFloat()
+                    )
+                )
+            }
+            tmp.sortBy { it.first }
+            for (t in tmp) clicks.add(t.second to t.third)
+        }
+        if (clicks.isEmpty()) {
+            template.release()
+            return null
+        }
+
+        val isz = meta.optJSONArray("image_size")
+        val srcW = if (isz != null && isz.length() >= 1) isz.optDouble(0, template.cols().toDouble()).toFloat()
+        else template.cols().toFloat()
+        val srcH = if (isz != null && isz.length() >= 2) isz.optDouble(1, template.rows().toDouble()).toFloat()
+        else template.rows().toFloat()
+
+        val rect = meta.optJSONArray("template_rect")
+        val x0 = if (rect != null && rect.length() >= 1) rect.optDouble(0, 0.0).toFloat() else 0f
+        val y0 = if (rect != null && rect.length() >= 2) rect.optDouble(1, 0.0).toFloat() else 0f
+
+        return PopupRule(
+            order = orderOf(src.id),
+            id = src.id,
+            name = meta.optString("rule_name", src.id),
+            srcW = if (srcW > 8f) srcW else template.cols().toFloat(),
+            srcH = if (srcH > 8f) srcH else template.rows().toFloat(),
+            rectX0 = x0,
+            rectY0 = y0,
+            metaThreshold = meta.optDouble("match_threshold", 0.8).toFloat(),
+            clicks = clicks,
+            template = template,
+            tplMean = tplMean,
+            tplStd = tplStd,
+        )
+    }
+
+    /** rule_01_boxdar → 1；没有数字的排到最后（900 起） */
+    private fun orderOf(id: String): Int =
+        ORDER_RE.find(id)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 900
+
+    private fun titleOf(ctx: Context, spec: String): String {
+        return if (spec.startsWith(FILE_PREFIX)) {
+            File(spec.removePrefix(FILE_PREFIX)).name
+        } else {
+            runCatching {
+                DocumentFile.fromTreeUri(ctx, Uri.parse(spec))?.name
+            }.getOrNull() ?: "规则包"
+        }
+    }
+
+    // ---------------- zip 导入 ----------------
+
+    /**
+     * 把用户选的 zip 解出来放到应用私有目录，返回目录。整包只有两层，逐条拷贝即可。
+     * 解完清掉临时文件；目录名固定 popup-pack，重复导入直接覆盖。
+     */
+    fun importZip(ctx: Context, uri: Uri): File {
+        val root = File(ctx.filesDir, "popup-pack")
+        if (root.exists()) root.deleteRecursively()
+        root.mkdirs()
+
+        val tmp = File(ctx.cacheDir, "popup-import.zip")
+        ctx.contentResolver.openInputStream(uri)?.use { ins ->
+            tmp.outputStream().use { outs -> ins.copyTo(outs) }
+        } ?: throw IOException("打不开所选 zip")
+
+        try {
+            ZipFile(tmp).use { zf ->
+                val entries = java.util.Collections.list(zf.entries()).filter { !it.isDirectory }
+                    .filter { !it.name.startsWith("__MACOSX/") && !it.name.substringAfterLast('/').startsWith("._") }
+                if (entries.isEmpty()) throw IOException("zip 是空的")
+                val firstSegs = entries.map { it.name.replace('\\', '/').substringBefore('/') }.toSet()
+                val strip = if (entries.all { it.name.contains('/') } && firstSegs.size == 1) {
+                    firstSegs.first() + "/"
+                } else ""
+                for (e in entries) {
+                    val rel = e.name.replace('\\', '/').removePrefix(strip)
+                    if (rel.isBlank() || rel.contains("..")) continue
+                    if (e.size > 8L * 1024 * 1024) continue
+                    val f = File(root, rel)
+                    if (!f.canonicalPath.startsWith(root.canonicalPath)) continue
+                    f.parentFile?.mkdirs()
+                    zf.getInputStream(e).use { ins -> f.outputStream().use { ins.copyTo(it) } }
+                }
+            }
+        } finally {
+            tmp.delete()
+        }
+        return root
+    }
+}
+
+/**
+ * 降分辨率比对：截屏和模板都要缩到同一个「对比宽度」再比。
+ *
+ * 每帧只做一次「缩 + 转灰度 + 转 CV_32F」，之后每条规则各自缩模板去 matchTemplate；
+ * 模板都很小，缩一次是几十微秒级，真正省下来的是整帧的匹配面积。
+ *
+ * 除了比分数，还会比「命中区跟模板的亮度/对比度」：
+ * TM_CCOEFF_NORMED 对整体明暗缩放不敏感，弹窗底下的蒙层把背景压暗到 20% 亮度，
+ * 模板照样能打到 0.84，于是背景的「再来一局/切换对手」会被误当成弹窗点掉。
+ * 所以命中区明显比模板暗（或被半透明蒙层压平对比度）就判「被遮挡」，这条不算命中。
+ */
+object PopupMatcher {
+
+    /** 对比度比低于它就算被半透明蒙层盖住了 */
+    const val DIM_CONTRAST_MIN = 0.60f
+
+    /** 多尺度候选倍率：模板跟实际画面差一圈时用 */
+    private val LADDER = floatArrayOf(0.94f, 1.0f, 1.06f)
+
+    data class Hit(
+        val score: Float,
+        val locX: Int,
+        val locY: Int,
+        val scale: Float,
+        /** 命中区平均灰度 / 模板平均灰度 */
+        val bright: Float,
+        /** 命中区标准差 / 模板标准差 */
+        val contrast: Float,
+        /** 相对 1.0 的额外倍率（0.94/1.0/1.06），用来记住这台手机要缩多少 */
+        val multi: Float,
+    )
+
+    class ScanResult(
+        val rule: PopupRule?,
+        val hit: Hit?,
+        /** 被判「压暗遮挡」的最强候选，只用来写状态提示 */
+        val blockedName: String,
+        val blockedScore: Float,
+        val blockedBright: Float,
+        val blockedContrast: Float,
+    ) {
+        val blocked: Boolean get() = rule == null && blockedScore > 0f
+    }
+
+    private class RuleBest(
+        val hit: Hit?,
+        val blockedScore: Float,
+        val blockedBright: Float,
+        val blockedContrast: Float,
+    )
+
+    /** 把整帧缩到 compareW 宽、转 CV_32F 灰度。调用方负责 release。 */
+    fun prepare(frame: Mat, compareW: Int): Mat {
+        val w = compareW.coerceIn(64, frame.cols())
+        val scale = w.toDouble() / frame.cols()
+        val h = Math.max(16, Math.round(frame.rows() * scale).toInt())
+        val small = Mat()
+        Imgproc.resize(frame, small, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+        val g8 = Mat()
+        Imgproc.cvtColor(small, g8, Imgproc.COLOR_RGB2GRAY)
+        small.release()
+        val g32 = Mat()
+        g8.convertTo(g32, CvType.CV_32F)
+        g8.release()
+        return g32
+    }
+
+    /**
+     * 整包扫描：按 order 升序，第一条 ≥ 阈值的就用它，后面的不看。
+     *
+     * 分两趟，为的是把钱花在刀口上：
+     *  ① 先用「上次认出来用的倍率」扫一整包（多数情况一趟命中，等于没多花开销）；
+     *  ② 一趟一无所获、而且开了多尺度容差，才补其余两档——弹窗被放大/缩小的情况走这里。
+     */
+    fun scan(
+        rules: List<PopupRule>,
+        gray32: Mat,
+        compareW: Int,
+        threshold: Float,
+        multiScale: Boolean,
+        scaleHint: Float,
+        dimCheck: Boolean,
+        dimRatio: Float,
+    ): ScanResult {
+        val hint = if (scaleHint in 0.90f..1.10f) scaleHint else 1.0f
+        val quick = scanLadder(rules, gray32, compareW, threshold, floatArrayOf(hint), dimCheck, dimRatio)
+        if (quick.rule != null || !multiScale) return quick
+        val rest = LADDER.filter { Math.abs(it - hint) > 0.004f }.toFloatArray()
+        if (rest.isEmpty()) return quick
+        val more = scanLadder(rules, gray32, compareW, threshold, rest, dimCheck, dimRatio)
+        if (more.rule != null) return more
+        return if (more.blockedScore >= quick.blockedScore) more else quick
+    }
+
+    private fun scanLadder(
+        rules: List<PopupRule>,
+        gray32: Mat,
+        compareW: Int,
+        threshold: Float,
+        scales: FloatArray,
+        dimCheck: Boolean,
+        dimRatio: Float,
+    ): ScanResult {
+        var blockedName = ""
+        var blockedScore = 0f
+        var blockedBright = 0f
+        var blockedContrast = 0f
+        for (r in rules) {
+            val best = matchRule(r, gray32, compareW, scales, dimCheck, dimRatio)
+            if (best.blockedScore > blockedScore) {
+                blockedScore = best.blockedScore
+                blockedBright = best.blockedBright
+                blockedContrast = best.blockedContrast
+                blockedName = r.name
+            }
+            val h = best.hit ?: continue
+            if (h.score >= threshold) return ScanResult(r, h, "", 0f, 0f, 0f)
+        }
+        return ScanResult(null, null, blockedName, blockedScore, blockedBright, blockedContrast)
+    }
+
+    /** 单条规则在给定倍率上匹配，取「没被判遮挡」的最高分 */
+    private fun matchRule(
+        rule: PopupRule,
+        gray32: Mat,
+        compareW: Int,
+        scales: FloatArray,
+        dimCheck: Boolean,
+        dimRatio: Float,
+    ): RuleBest {
+        if (!Cv.ok || gray32.empty() || rule.template.empty()) return RuleBest(null, 0f, 0f, 0f)
+        val base = compareW.toFloat() / rule.srcW.coerceAtLeast(8f)
+        var best: Hit? = null
+        var blockedScore = 0f
+        var blockedBright = 0f
+        var blockedContrast = 0f
+        for (m in scales) {
+            val s = base * m
+            if (s <= 0f) continue
+            val tw = Math.round(rule.template.cols() * s).coerceAtLeast(8)
+            val th = Math.round(rule.template.rows() * s).coerceAtLeast(8)
+            if (tw > gray32.cols() || th > gray32.rows()) continue
+
+            val tpl = Mat()
+            val tpl32 = Mat()
+            val res = Mat()
+            try {
+                Imgproc.resize(
+                    rule.template, tpl, Size(tw.toDouble(), th.toDouble()),
+                    0.0, 0.0, Imgproc.INTER_AREA
+                )
+                tpl.convertTo(tpl32, CvType.CV_32F)
+                Imgproc.matchTemplate(gray32, tpl32, res, Imgproc.TM_CCOEFF_NORMED)
+                val mm = Core.minMaxLoc(res)
+                val lx = mm.maxLoc.x.toInt()
+                val ly = mm.maxLoc.y.toInt()
+                val score = mm.maxVal.toFloat()
+
+                // 命中区的亮度 / 对比度跟模板比：被弹窗蒙层压暗过的背景会明显偏低
+                var bright = 1f
+                var contrast = 1f
+                val roi = gray32.submat(ly, ly + th, lx, lx + tw)
+                try {
+                    val mMat = MatOfDouble()
+                    val sdMat = MatOfDouble()
+                    Core.meanStdDev(roi, mMat, sdMat)
+                    val ma = mMat.toArray()
+                    val sa = sdMat.toArray()
+                    if (ma.isNotEmpty()) bright = (ma[0] / rule.tplMean.coerceAtLeast(1f)).toFloat()
+                    if (sa.isNotEmpty()) contrast = (sa[0] / rule.tplStd.coerceAtLeast(1f)).toFloat()
+                    mMat.release()
+                    sdMat.release()
+                } finally {
+                    roi.release()
+                }
+
+                if (dimCheck && (bright < dimRatio || contrast < DIM_CONTRAST_MIN)) {
+                    if (score > blockedScore) {
+                        blockedScore = score
+                        blockedBright = bright
+                        blockedContrast = contrast
+                    }
+                    continue
+                }
+                val cur = best
+                if (cur == null || score > cur.score) {
+                    best = Hit(score, lx, ly, s, bright, contrast, m)
+                }
+            } catch (_: Throwable) {
+                // 单条规则算错不影响别的规则
+            } finally {
+                tpl.release()
+                tpl32.release()
+                res.release()
+            }
+        }
+        return RuleBest(best, blockedScore, blockedBright, blockedContrast)
+    }
+
+    /**
+     * 把 clicks.json 的源图坐标换算成屏幕坐标。
+     * 先算「对比画面」里的位置，再按 截屏宽/对比宽 放回屏幕。
+     */
+    fun screenPoint(
+        rule: PopupRule,
+        click: Pair<Float, Float>,
+        hit: Hit,
+        compareW: Int,
+        screenW: Int,
+    ): Pair<Float, Float> {
+        val cx = hit.locX + (click.first - rule.rectX0) * hit.scale
+        val cy = hit.locY + (click.second - rule.rectY0) * hit.scale
+        val k = screenW.toFloat() / compareW.coerceAtLeast(1)
+        return cx * k to cy * k
+    }
+}
