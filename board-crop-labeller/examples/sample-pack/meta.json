@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "grid_n": 15,
+  "source_name": "screenshot.png",
+  "image_size": [
+    1000,
+    1000
+  ],
+  "box": [
+    150,
+    150,
+    850,
+    850
+  ],
+  "cell": 50.0,
+  "half": 25.0,
+  "clamped_out_of_bounds": 0,
+  "categories": {
+    "empty": {
+      "display": "空交点",
+      "files": [
+        "00_00.png",
+        "00_01.png",
+        "01_00.png",
+        "05_05.png",
+        "14_14.png"
+      ]
+    },
+    "black": {
+      "display": "黑棋",
+      "files": [
+        "03_03.png",
+        "07_07.png",
+        "11_03.png"
+      ]
+    },
+    "white": {
+      "display": "白棋",
+      "files": [
+        "03_11.png",
+        "09_05.png"
+      ]
+    }
+  }
+}
