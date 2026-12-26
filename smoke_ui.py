@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gomoku_assistant.ui as ui_module  # noqa: E402
 from gomoku_assistant.ui import GomokuApp  # noqa: E402
+from gomoku_assistant.engine import BLACK, EMPTY, WHITE  # noqa: E402
 
 FAILURES: list[str] = []
 
@@ -132,6 +133,33 @@ xhair = app.canvas.find_withtag("xhair")
 check("未点击时十字线条数", len(xhair), 2)
 colors = {app.canvas.itemcget(item, "fill").lower() for item in xhair}
 check("十字线颜色", colors, {"#4ade80"})
+
+# ---- 9. 存活度佐证：密集对局放宽线可见性，稀疏局面严格，几何明显错位仍拦截 ----
+dense = np.full((15, 15), EMPTY, dtype=np.int8)
+dense[:4, :] = BLACK  # 60 子，中盘满子
+sparse = np.full((15, 15), EMPTY, dtype=np.int8)
+sparse[0, 0] = BLACK
+sparse[1, 1] = WHITE  # 2 子，开局
+check("密集对局 43% 存活度放行", app._liveness_ok(0.43, dense), True)
+check("稀疏局面 43% 存活度拦截", app._liveness_ok(0.43, sparse), False)
+check("密集但几何错位(10%)仍拦截", app._liveness_ok(0.10, dense), False)
+
+# ---- 10. 模板模式几何确认后跳过几何类门槛；颜色模式仍严格；重置几何清标记 ----
+app._geometry_confirmed = False
+check("初始未确认几何", app._geometry_confirmed, False)
+check("未确认不跳过几何校验", app._skip_geometry_checks(), False)
+app.template_lib = _FakeLibrary()
+app.recognition_mode.set("template")
+app._geometry_confirmed = True
+check("模板已确认跳过几何校验", app._skip_geometry_checks(), True)
+app.recognition_mode.set("color")
+app.template_lib = None
+check("颜色模式不跳过几何校验", app._skip_geometry_checks(), False)
+app.recognition_mode.set("template")
+app.template_lib = _FakeLibrary()
+app._geometry_confirmed = True
+app._invalidate_geometry()
+check("重置几何后标记清空", app._geometry_confirmed, False)
 
 app.close()
 shutil.rmtree(bad_dir, ignore_errors=True)

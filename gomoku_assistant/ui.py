@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import json
 import os
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 import cv2
 import numpy as np
@@ -42,6 +43,10 @@ from .windows import (
 
 class GomokuApp:
     GRID_LIVENESS_THRESHOLD = 0.65
+    # 密集对局（棋子达到此数量）时网格线被棋子盖住属正常，放宽线可见性要求。
+    DENSE_STONE_COUNT = 10
+    # 密集对局放宽后的存活度下限：几何明显错位/页面切走仍要拦住。
+    DENSE_LIVENESS_FLOOR = 0.35
     COLORS = {
         "window": "#14171a",
         "surface": "#1d2226",
@@ -65,6 +70,10 @@ class GomokuApp:
         self._window_choices: dict[str, WindowInfo] = {}
         self._locked_geometry: BoardGeometry | None = None
         self._locked_capture_shape: tuple[int, int] | None = None
+        # 模板模式下几何已被一次成功识别确认；确认后后续采样复用锁定棋盘框，
+        # 不再反复跑网格存活度/定位置信度这类几何类门槛（满子局面线被盖住时
+        # 这些代理特征会失真）。颜色阈值模式不使用该标记。
+        self._geometry_confirmed = False
         self._photo: ImageTk.PhotoImage | None = None
         self._view_transform: tuple[float, float, float, int, int] | None = None
         self._selection_start: tuple[float, float] | None = None
@@ -118,6 +127,14 @@ class GomokuApp:
         self.auto_enabled = tk.BooleanVar(value=False)
         self.interval_seconds = tk.DoubleVar(value=0.5)  # 自动模式采样间隔：一秒两次
         self.strength_seconds = tk.StringVar(value="5.0")
+        # 自动化控制（弹窗应对）：导入规则包后，采样时先扫弹窗模板，匹配到就按顺序点击。
+        self.auto_control_enabled = tk.BooleanVar(value=False)
+        self.rules_folder_text = tk.StringVar(value="")
+        self.rules_count_text = tk.StringVar(value="规则模板数量：")
+        self._rules: list[dict] = []
+        self._active_rule: dict | None = None
+        self._active_click_index: int = 0
+        self._active_scale: float = 1.0
         self.status_text = tk.StringVar(value="等待识别棋盘")
         self.stats_text = tk.StringVar(value="黑 0  ·  白 0  ·  当前手：未知")
         self.detail_text = tk.StringVar(value="自动点击默认关闭。先识别并核对预览，再开启点击权限。")
@@ -215,6 +232,20 @@ class GomokuApp:
         )
         style.map("TRadiobutton", background=[("active", self.COLORS["surface"])])
         style.configure("TSeparator", background=self.COLORS["border"])
+        # 深色滚动条：trough 用 surface，滑块用 surface_alt，箭头和滑块 hover 用 border。
+        style.configure(
+            "Vertical.TScrollbar",
+            background=self.COLORS["surface_alt"],
+            troughcolor=self.COLORS["surface"],
+            bordercolor=self.COLORS["surface"],
+            arrowcolor=self.COLORS["muted"],
+            lightcolor=self.COLORS["surface_alt"],
+            darkcolor=self.COLORS["surface_alt"],
+        )
+        style.map(
+            "Vertical.TScrollbar",
+            background=[("active", self.COLORS["border"])],
+        )
         style.configure(
             "TCombobox",
             fieldbackground=self.COLORS["surface_alt"],
@@ -286,9 +317,34 @@ class GomokuApp:
         self.canvas.bind("<KeyPress-Down>", self._selection_key)
         self.canvas.bind("<KeyPress-Return>", self._selection_return)
 
-        controls = ttk.Frame(paned, style="Panel.TFrame", padding=16, width=348)
-        paned.add(controls, minsize=348)
-        controls.grid_propagate(False)
+        # 右侧功能区：Canvas+Scrollbar 实现纵向滚动，内容超出窗口高度时可滚轮翻。
+        controls_outer = ttk.Frame(paned, style="Panel.TFrame", width=348)
+        paned.add(controls_outer, minsize=348)
+        controls_outer.columnconfigure(0, weight=1)
+        controls_outer.rowconfigure(0, weight=1)
+        _controls_canvas = tk.Canvas(
+            controls_outer, background=self.COLORS["window"],
+            highlightthickness=0, borderwidth=0,
+        )
+        _controls_scroll = ttk.Scrollbar(
+            controls_outer, orient="vertical", command=_controls_canvas.yview)
+        _controls_canvas.configure(yscrollcommand=_controls_scroll.set)
+        _controls_canvas.grid(row=0, column=0, sticky="nsew")
+        _controls_scroll.grid(row=0, column=1, sticky="ns")
+        controls = ttk.Frame(_controls_canvas, style="Panel.TFrame", padding=16)
+        _cw_id = _controls_canvas.create_window((0, 0), window=controls, anchor="nw")
+        controls.bind(
+            "<Configure>",
+            lambda e: _controls_canvas.configure(scrollregion=_controls_canvas.bbox("all")),
+        )
+        _controls_canvas.bind(
+            "<Configure>",
+            lambda e: _controls_canvas.itemconfigure(_cw_id, width=e.width),
+        )
+        def _on_wheel(event):
+            _controls_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        _controls_canvas.bind("<Enter>", lambda e: _controls_canvas.bind_all("<MouseWheel>", _on_wheel))
+        _controls_canvas.bind("<Leave>", lambda e: _controls_canvas.unbind_all("<MouseWheel>"))
         controls.columnconfigure(0, weight=1)
 
         row = 0
@@ -499,6 +555,36 @@ class GomokuApp:
             ),
         ).grid(row=0, column=2, padx=(6, 0))
         row += 1
+        ttk.Separator(controls).grid(row=row, column=0, sticky="ew", pady=9)
+        row += 1
+
+        ttk.Label(controls, text="自动化控制", font=("Microsoft YaHei UI", 11, "bold")).grid(
+            row=row, column=0, sticky="w")
+        row += 1
+        auto_ctrl_row = ttk.Frame(controls, style="Panel.TFrame")
+        auto_ctrl_row.grid(row=row, column=0, sticky="ew", pady=(8, 6))
+        ttk.Checkbutton(
+            auto_ctrl_row,
+            text="开启弹窗自动处理",
+            variable=self.auto_control_enabled,
+            command=self._on_auto_control_toggle,
+        ).pack(side="left")
+        row += 1
+        rules_row = ttk.Frame(controls, style="Panel.TFrame")
+        rules_row.grid(row=row, column=0, sticky="ew", pady=(0, 6))
+        rules_row.columnconfigure(1, weight=1)
+        ttk.Button(rules_row, text="导入规则包文件夹", command=self._import_rules_folder).grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(rules_row, textvariable=self.rules_folder_text, style="Muted.TLabel", wraplength=200).grid(
+            row=0, column=1, sticky="ew", padx=(8, 0))
+        row += 1
+        ttk.Label(
+            controls,
+            textvariable=self.rules_count_text,
+            style="Muted.TLabel",
+            wraplength=300,
+        ).grid(row=row, column=0, sticky="w", pady=(0, 12))
+        row += 1
         footer = ttk.Frame(shell, style="App.TFrame")
         footer.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         footer.columnconfigure(1, weight=1)
@@ -565,8 +651,7 @@ class GomokuApp:
             self._pending_engine_result = None
             self._scan_failures = 0
         self._target_hwnd = window.hwnd
-        self._locked_geometry = None
-        self._locked_capture_shape = None
+        self._invalidate_geometry()
         self.scan = None
         self.suggestion = None
         self.auto_state.reset()
@@ -580,8 +665,7 @@ class GomokuApp:
             self._engine_context = None
             self._pending_engine_result = None
             self._scan_failures = 0
-        self._locked_geometry = None
-        self._locked_capture_shape = None
+        self._invalidate_geometry()
         self.scan = None
         self.auto_state.reset()
 
@@ -647,6 +731,21 @@ class GomokuApp:
             return 0.0
         return float(min(self.scan.geometry.confidence, self.scan.grid_liveness))
 
+    def _skip_geometry_checks(self) -> bool:
+        """模板模式且几何已被一次成功识别确认后，跳过几何类后置门槛。
+
+        满子对局网格线被棋子盖住，网格存活度/定位置信度这类基于线可见性的
+        代理特征会失真；几何框一旦锁定并确认，后续采样直接复用，不再反复复测。
+        颜色阈值模式不使用该标记，门槛保持原样。
+        """
+        return self._template_mode_active() and self._geometry_confirmed
+
+    def _invalidate_geometry(self) -> None:
+        """放弃当前锁定棋盘框与确认状态，下一轮重新定位识别。"""
+        self._locked_geometry = None
+        self._locked_capture_shape = None
+        self._geometry_confirmed = False
+
     def _stone_threshold(self) -> float:
         """棋子置信度门槛 = 滑块值 × 0.6，小数位数与滑块值一致。
 
@@ -657,6 +756,19 @@ class GomokuApp:
         text = str(slider)
         decimals = len(text.split(".")[1]) if "." in text else 0
         return round(slider * 0.6, decimals)
+
+    def _liveness_ok(self, liveness: float, board: np.ndarray) -> bool:
+        """存活度是否放行，结合棋子密度佐证。
+
+        满子对局里网格线被棋子盖住，线-板对比自然变弱，单靠网格线可见性会把
+        正在进行的棋局误判成"页面已切走"。棋子达到密集对局数量时，说明棋盘
+        确实在对局中，放宽线可见性到 DENSE_LIVENESS_FLOOR；稀疏局面（开局/
+        空盘）仍按严格门槛要求网格线可见。几何明显错位时两档都拦住。
+        """
+        stone_count = int(np.count_nonzero(board != EMPTY))
+        if stone_count >= self.DENSE_STONE_COUNT:
+            return liveness >= self.DENSE_LIVENESS_FLOOR
+        return liveness >= self.GRID_LIVENESS_THRESHOLD
 
     @staticmethod
     def _turn(board: np.ndarray) -> int | None:
@@ -673,26 +785,29 @@ class GomokuApp:
         turn_text = "黑" if turn == BLACK else "白" if turn == WHITE else "计数异常"
         self.stats_text.set(f"黑 {black}  ·  白 {white}  ·  当前手：{turn_text}")
 
-    def scan_screen(self, quiet: bool = False, force_locate: bool = False) -> bool:
+    def scan_screen(self, quiet: bool = False, force_locate: bool = False,
+                     preframe: tuple[np.ndarray, tuple[int, int]] | None = None) -> bool:
         try:
-            image_rgb, origin = self._capture_target()
+            if preframe is not None:
+                image_rgb, origin = preframe
+            else:
+                image_rgb, origin = self._capture_target()
             capture_shape = image_rgb.shape[:2]
             if force_locate or self._locked_capture_shape != capture_shape:
-                self._locked_geometry = None
-                self._locked_capture_shape = None
+                self._invalidate_geometry()
             if self._locked_geometry is None:
                 base_geometry = locate_board(image_rgb, self.board_size.get())
                 self._locked_geometry = with_screen_origin(base_geometry, (0, 0))
                 self._locked_capture_shape = capture_shape
             geometry = with_screen_origin(self._locked_geometry, origin)
-            liveness = grid_liveness(image_rgb, geometry)
             board, stone_confidence = self._read_board(image_rgb, geometry)
+            liveness = grid_liveness(image_rgb, geometry)
             self.scan = ScanResult(image_rgb, geometry, board, stone_confidence, liveness)
             self.suggestion = None
             self._show_scan()
             self._update_stats()
             self._refresh_stone_color()  # 持续识别执棋颜色（颜色变化自动更新并重画方框）
-            if liveness < self.GRID_LIVENESS_THRESHOLD:
+            if not self._skip_geometry_checks() and not self._liveness_ok(liveness, board):
                 self._set_status(
                     "棋盘网格已失效",
                     f"当前锁定网格存活度 {liveness:.0%}，可能已切换页面、被遮挡或发生平移；为避免误点，已拒绝本次操作。",
@@ -700,7 +815,7 @@ class GomokuApp:
                 return False
             board_quality = min(geometry.confidence, liveness)
             stone_min = float(np.min(stone_confidence))
-            if board_quality < self.confidence_threshold.get():
+            if not self._skip_geometry_checks() and board_quality < self.confidence_threshold.get():
                 self._set_status(
                     "棋盘识别置信度不足",
                     f"棋盘定位/网格存活度最低 {board_quality:.0%}，低于门槛 {self.confidence_threshold.get():.0%}。请重新识别或手动框选。",
@@ -730,6 +845,10 @@ class GomokuApp:
                         "棋盘已识别",
                         f"已锁定目标窗口网格（颜色阈值）；定位 {geometry.confidence:.0%}，最低交点 {stone_min:.0%}（棋子门槛 {self._stone_threshold():.0%}）。",
                     )
+            # 模板模式通过全部校验后确认当前棋盘框；后续采样复用该框，
+            # 跳过几何类复测门槛（颜色模式不置位，门槛保持原样）。
+            if self._template_mode_active():
+                self._geometry_confirmed = True
             return True
         except (DetectionError, OSError, ValueError) as exc:
             self._set_status("自动识别失败" if quiet else "识别失败", str(exc))
@@ -769,6 +888,7 @@ class GomokuApp:
             self._set_status("导入模板失败", str(exc))
             return "invalid"
         self.template_lib = library
+        self._geometry_confirmed = False
         self.recognition_mode.set("template")
         folder_name = os.path.basename(folder.rstrip("\\/"))
         self.template_folder_text.set(f"已导入：{folder_name}")
@@ -780,6 +900,8 @@ class GomokuApp:
         return "ok"
 
     def _recognition_mode_changed(self) -> None:
+        # 切换识别方式后放弃旧的几何确认状态，下一轮按新模式重新校验确认。
+        self._geometry_confirmed = False
         if self.recognition_mode.get() == "template":
             if self.template_lib is None:
                 # 切换到模板匹配自动进入导入文件夹模式；导入失败/取消直接切回颜色阈值。
@@ -807,7 +929,7 @@ class GomokuApp:
 
     def _current_search_board(self) -> tuple[np.ndarray, int] | None:
         assert self.scan is not None
-        if self._board_quality() < self.confidence_threshold.get():
+        if not self._skip_geometry_checks() and self._board_quality() < self.confidence_threshold.get():
             self._set_status("暂不计算", "棋盘定位置信度未达到门槛，请先校准。")
             return None
         if np.min(self.scan.stone_confidence) < self._stone_threshold():
@@ -1394,8 +1516,12 @@ class GomokuApp:
                     f"定位置信度 {geometry.confidence:.0%}，但当前网格存活度仅 {liveness:.0%}；请框住完整网格。",
                 )
             else:
+                if self._template_mode_active():
+                    # 人工框选即确认棋盘框：模板模式后续复用，跳过几何复测。
+                    self._geometry_confirmed = True
                 self._set_status("手动校准完成", f"网格置信度 {geometry.confidence:.0%}。请核对棋子预览。")
         except (DetectionError, ValueError) as exc:
+            self._geometry_confirmed = False
             self._set_status("框选无效", str(exc))
             self._selecting = True
             self.canvas.configure(cursor="crosshair")
@@ -1703,6 +1829,152 @@ class GomokuApp:
         else:
             self._resume_auto_after_engine()
 
+    # ---------- 自动化控制（弹窗应对） ----------
+    def _on_auto_control_toggle(self) -> None:
+        """勾选开启弹窗处理时，如果还没导入规则包就自动弹出导入窗口。"""
+        if self.auto_control_enabled.get() and not self._rules:
+            self._import_rules_folder()
+
+    def _import_rules_folder(self) -> None:
+        folder = filedialog.askdirectory(title="选择规则包文件夹")
+        if not folder:
+            # 用户取消选择：如果是从勾选触发的，把勾选取消掉
+            if self.auto_control_enabled.get() and not self._rules:
+                self.auto_control_enabled.set(False)
+            return
+        rules = self._load_rules(folder)
+        if not rules:
+            self._set_status("未找到规则", f"在 {folder} 下未找到有效规则子目录。")
+            if self.auto_control_enabled.get():
+                self.auto_control_enabled.set(False)
+            return
+        self._rules = rules
+        self._active_rule = None
+        self._active_click_index = 0
+        self.rules_folder_text.set("已导入：" + os.path.basename(folder))
+        self.rules_count_text.set(f"规则模板数量：{len(rules)} 条")
+        self._set_status("规则包已加载", f"已加载 {len(rules)} 条弹窗规则。")
+
+    def _load_rules(self, folder: str) -> list[dict]:
+        rules: list[dict] = []
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return rules
+        for name in names:
+            sub = os.path.join(folder, name)
+            if not os.path.isdir(sub):
+                continue
+            tpl_path = os.path.join(sub, "template.png")
+            meta_path = os.path.join(sub, "meta.json")
+            clicks_path = os.path.join(sub, "clicks.json")
+            if not (os.path.exists(tpl_path) and os.path.exists(meta_path) and os.path.exists(clicks_path)):
+                continue
+            try:
+                tpl = cv2.imdecode(np.fromfile(tpl_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if tpl is None or tpl.size == 0:
+                    continue
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                with open(clicks_path, "r", encoding="utf-8") as f:
+                    clicks = json.load(f)
+                rect = meta.get("template_rect", [0, 0, 0, 0])
+                img_size = meta.get("image_size", [tpl.shape[1], tpl.shape[0]])
+                rules.append({
+                    "name": meta.get("rule_name", name),
+                    "template": tpl,
+                    "threshold": float(meta.get("match_threshold", 0.8)),
+                    "template_rect": (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])),
+                    "source_size": (int(img_size[0]), int(img_size[1])),  # (w, h) 源截图尺寸
+                    "clicks": [(int(c["x"]), int(c["y"])) for c in sorted(clicks, key=lambda c: c["order"])],
+                })
+            except Exception:
+                continue
+        return rules
+
+    def _match_one_rule(self, rule: dict, gray: np.ndarray, hint_scale: float) -> tuple[float, tuple[int, int], float] | None:
+        """对单个规则做多尺度模板匹配。返回 (最高分, 匹配位置, 实际缩放比) 或 None。"""
+        tpl_gray = cv2.cvtColor(rule["template"], cv2.COLOR_RGB2GRAY)
+        best_val = -1.0
+        best_loc = (0, 0)
+        best_scale = 1.0
+        # 在预测比例附近多试几档，覆盖窗口缩放偏差（3 档足够，减少计算量）
+        for s in (0.92, 1.0, 1.08):
+            scale = hint_scale * s
+            if scale <= 0.1:
+                continue
+            new_w = max(8, int(tpl_gray.shape[1] * scale))
+            new_h = max(8, int(tpl_gray.shape[0] * scale))
+            if new_h > gray.shape[0] or new_w > gray.shape[1]:
+                continue
+            tpl_s = cv2.resize(tpl_gray, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            res = cv2.matchTemplate(gray, tpl_s, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if max_val > best_val:
+                best_val = max_val
+                best_loc = max_loc
+                best_scale = scale
+        if best_val < 0:
+            return None
+        return (best_val, best_loc, best_scale)
+
+    def _check_popup_rules(self, frame: np.ndarray) -> tuple[dict, int, int] | None:
+        """在截图帧上匹配弹窗模板。返回 (规则, 客户区x, 客户区y) 或 None。
+
+        多尺度匹配：根据当前截图与源截图的尺寸比预测缩放，在附近 ±15% 内多试几档。
+        一个采样最多返回一个点击点：如果已有正在执行的规则，继续点下一个；
+        如果是新匹配到的规则，从第一个点击点开始。
+        """
+        if not self._rules:
+            return None
+        gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        cur_h, cur_w = gray.shape[:2]
+        # 如果正在执行某个规则的点击序列，继续匹配这个规则是否还在
+        if self._active_rule is not None:
+            rule = self._active_rule
+            src_w, src_h = rule["source_size"]
+            hint = cur_w / src_w if src_w > 0 else 1.0
+            hit = self._match_one_rule(rule, gray, hint)
+            if hit is None or hit[0] < rule["threshold"]:
+                self._active_rule = None
+                self._active_click_index = 0
+                return None
+            if self._active_click_index >= len(rule["clicks"]):
+                self._active_rule = None
+                self._active_click_index = 0
+                return None
+            cx, cy = self._rule_click_xy(rule, hit[1], hit[2])
+            return (rule, cx, cy)
+        # 新匹配：按优先级顺序（文件夹数字序号，小=高优先级）找第一个超阈值的规则。
+        # 同时命中多个规则时，优先执行序号最小的那个，不管其他规则置信度多高。
+        for rule in self._rules:
+            src_w, src_h = rule["source_size"]
+            hint = cur_w / src_w if src_w > 0 else 1.0
+            hit = self._match_one_rule(rule, gray, hint)
+            if hit is None:
+                continue
+            val, loc, scale = hit
+            if val >= rule["threshold"]:
+                self._active_rule = rule
+                self._active_click_index = 0
+                self._active_scale = scale
+                cx, cy = self._rule_click_xy(rule, loc, scale)
+                return (rule, cx, cy)
+        return None
+
+    def _rule_click_xy(self, rule: dict, match_loc: tuple[int, int], scale: float) -> tuple[int, int]:
+        """把 clicks.json 里的源图坐标换算成当前截图里的客户区坐标。
+
+        scale 是模板实际命中的缩放比（当前模板尺寸 / 原始模板尺寸），
+        所以源图坐标到当前坐标的偏移也要乘这个 scale。
+        """
+        tx0, ty0, tx1, ty1 = rule["template_rect"]
+        cx_src, cy_src = rule["clicks"][self._active_click_index]
+        # 模板在源图里的偏移 → 在当前截图里的偏移 = (cx_src - tx0) * scale
+        cx = match_loc[0] + (cx_src - tx0) * scale
+        cy = match_loc[1] + (cy_src - ty0) * scale
+        return int(cx), int(cy)
+
     def _auto_tick(self) -> None:
         self._auto_job = None
         try:
@@ -1712,13 +1984,52 @@ class GomokuApp:
                 return  # 手动框选棋盘期间暂停采样点击，循环保持运行，框选完成后恢复
             if not self.click_allowed.get():
                 return  # 点击权限关闭时保持采样但不点击，也不停用自动模式，恢复后自动续点
-            valid = self.scan_screen(quiet=True)
+            # 先截一次图，交给棋盘识别；棋盘识别失败时再用同一张图查弹窗。
+            preframe: tuple[np.ndarray, tuple[int, int]] | None = None
+            try:
+                preframe = capture_window(self._target_hwnd)
+            except Exception:
+                preframe = None
+            valid = self.scan_screen(quiet=True, preframe=preframe)
             if not valid or self.scan is None:
-                # 识别失败不再停用自动模式：持续重新识别窗口，直到恢复。
+                # 棋盘识别失败：可能是弹窗遮挡，用刚才的截图查弹窗规则。
+                if self.auto_control_enabled.get() and self._rules and preframe is not None:
+                    hit = self._check_popup_rules(preframe[0])
+                    if hit is not None:
+                        rule, cx, cy = hit
+                        ox, oy = preframe[1]
+                        try:
+                            click_window(self._target_hwnd, ox + cx, oy + cy, clicks=1)
+                            self._active_click_index += 1
+                            self._set_status(
+                                "弹窗处理中",
+                                f"{rule['name']}：已点第 {self._active_click_index}/{len(rule['clicks'])} 步",
+                            )
+                        except Exception as click_exc:
+                            self._set_status("弹窗点击失败", f"{rule['name']}：{click_exc}")
+                        return
+                # 确实不是弹窗，持续重试棋盘识别
                 self._scan_failures += 1
                 self._set_status("等待重新识别", f"识别暂时失败（已重试 {self._scan_failures} 次），将持续重试。")
                 return
             self._scan_failures = 0
+            # 棋盘识别成功：如果正在执行弹窗点击序列（弹窗刚被点掉还没完全消失），继续点完。
+            if self.auto_control_enabled.get() and self._active_rule is not None:
+                hit = self._check_popup_rules(self.scan.image_rgb)
+                if hit is not None:
+                    rule, cx, cy = hit
+                    ox = self.scan.geometry.screen_left
+                    oy = self.scan.geometry.screen_top
+                    try:
+                        click_window(self._target_hwnd, ox + cx, oy + cy, clicks=1)
+                        self._active_click_index += 1
+                        self._set_status(
+                            "弹窗处理中",
+                            f"{rule['name']}：已点第 {self._active_click_index}/{len(rule['clicks'])} 步",
+                        )
+                    except Exception as click_exc:
+                        self._set_status("弹窗点击失败", f"{rule['name']}：{click_exc}")
+                    return
             if self._pending_engine_result is not None:
                 move, context = self._pending_engine_result
                 self._pending_engine_result = None
