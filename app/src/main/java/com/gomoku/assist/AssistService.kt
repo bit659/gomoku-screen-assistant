@@ -496,10 +496,10 @@ class AssistService : Service() {
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 handler.post {
+                    // capturing 已经被我们自己置回 false，说明这是 teardownCapture 里主动 stop() 的回声，
+                    // 不要再提示"系统已结束"。只有真正被系统回收时才收掉服务并提示用户重来。
+                    if (!capturing) return@post
                     teardownCapture()
-                    // 系统随时可能回收录屏（拔掉共享、被系统终止、切到别的应用共享等）。
-                    // 回收后旧令牌永久失效，还留着悬浮窗只会让用户反复点「启动」反复过授权，
-                    // 所以这里直接收掉服务，把状态说清楚。
                     toast("系统已结束录屏，请回主页重新点「启动」")
                     stopSelf()
                 }
