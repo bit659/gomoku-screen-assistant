@@ -590,11 +590,16 @@ class AssistService : Service() {
                 r.surface, null, handler
             )
         } catch (t: Throwable) {
+            android.util.Log.w("GomokuAssist", "录制建第二路镜像失败: " + t.javaClass.simpleName + " / " + t.message)
             null
         }
         if (vd == null) {
             try { r.release() } catch (_: Throwable) {}
-            setStatus("录制启动失败：无法建立第二路镜像")
+            setStatus(
+                if (Build.VERSION.SDK_INT >= 34)
+                    "录制启动失败：系统限制同一录屏会话开第二路镜像"
+                else "录制启动失败：无法建立第二路镜像"
+            )
             return
         }
         try {
@@ -703,6 +708,10 @@ class AssistService : Service() {
         if (!prefs.builtinRecArmed && recording) stopRecording()
     }
 
+    /**
+     * 第一次建镜像。Android 14+ 的硬规矩：同一个 MediaProjection 实例只许调用一次
+     * createVirtualDisplay，所以这个方法一辈子只用一次；转屏等尺寸变化走 [resizeVirtualDisplay]。
+     */
     private fun createVirtualDisplay() {
         val metrics = realMetrics()
         frameW = metrics.widthPixels
@@ -724,6 +733,58 @@ class AssistService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface, null, ch
         )
+    }
+
+    /**
+     * 屏幕方向/尺寸变了：**复用**原来的 MediaProjection 和 VirtualDisplay，
+     * 只 resize + 换一块新的 ImageReader surface。
+     *
+     * 这是官方给「处理配置变更」的写法。老代码在转屏时又 createVirtualDisplay 了一次，
+     * 从 Android 14 起会抛 SecurityException；部分 ROM 更狠，会直接再顶一次录屏授权弹窗，
+     * 而弹窗本身又触发一次屏幕变化回调 → 再 create → 再弹，于是「点允许又马上弹」死循环。
+     * 安卓 12 没这条规矩，所以那边一直正常。
+     */
+    private fun resizeVirtualDisplay(): Boolean {
+        val vd = virtualDisplay ?: return false
+        val m = realMetrics()
+        val w = m.widthPixels
+        val h = m.heightPixels
+        if (w < 200 || h < 200) return false
+        val th = captureThread ?: HandlerThread("gomoku-capture").also { it.start() }
+        if (captureThread == null) captureThread = th
+        val oldReader = imageReader
+        val r = try {
+            ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3).also {
+                it.setOnImageAvailableListener({ rd -> onFrame(rd) }, Handler(th.looper))
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("GomokuAssist", "转屏重建 ImageReader 失败: " + t.message)
+            return false
+        }
+        var ok = false
+        try {
+            vd.resize(w, h, m.densityDpi)
+            vd.surface = r.surface
+            ok = true
+        } catch (t: Throwable) {
+            android.util.Log.w("GomokuAssist", "VirtualDisplay.resize 失败，改用只换 surface: " + t.message)
+            ok = try {
+                vd.surface = r.surface
+                true
+            } catch (t2: Throwable) {
+                android.util.Log.w("GomokuAssist", "VirtualDisplay.setSurface 失败: " + t2.message)
+                false
+            }
+        }
+        if (!ok) {
+            try { r.close() } catch (_: Throwable) {}
+            return false
+        }
+        imageReader = r
+        frameW = w
+        frameH = h
+        try { oldReader?.close() } catch (_: Throwable) {}
+        return true
     }
 
     private fun teardownCapture() {
@@ -751,6 +812,10 @@ class AssistService : Service() {
 
     private fun onScreenChanged() {
         if (projection == null) return
+        // 只有真的换了方向/分辨率才处理：系统图标、授权弹窗这类图层显隐也会发 onDisplayChanged，
+        // 老代码每次都整段重建，弹窗一起来就自己把自己拉进死循环
+        val m = realMetrics()
+        if (imageReader != null && m.widthPixels == frameW && m.heightPixels == frameH) return
         prefs.clearGeometry()
         lastResult = null
         clearMarks()
@@ -764,7 +829,12 @@ class AssistService : Service() {
             toast("屏幕方向变了，录像已保存")
         }
         refreshChips()
-        createVirtualDisplay()
+        if (!resizeVirtualDisplay()) {
+            toast("屏幕方向变化后画面重建失败，请回主页重新点「启动」")
+            teardownCapture()
+            stopSelf()
+            return
+        }
         toast("屏幕方向变化，请重新框选棋盘")
         setStatus("请重新框选棋盘")
     }
