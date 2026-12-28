@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Bundle
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -70,11 +71,22 @@ class AssistService : Service() {
         const val ACTION_REC_CHANGED = "com.gomoku.assist.action.REC_CHANGED"
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
+        /** 授权令牌在 Bundle 里的键：先装包再传，避开 API 33+ 的类型检查 */
+        const val EXTRA_TOKEN = "token"
         const val CH_ID = "gomoku_fg"
         const val NOTI_ID = 1101
 
         @Volatile
         var alive = false
+            private set
+
+        /**
+         * 当前是否握着一个可用的录屏投影。
+         * Android 14+ 起授权令牌是一次性的，系统回收后旧 Intent 永久失效，
+         * 主页据此判断「要不要再弹一次授权」。
+         */
+        @Volatile
+        var capturing = false
             private set
 
         @Volatile
@@ -323,7 +335,14 @@ class AssistService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startInForeground()
+        // Android 14+：带 mediaProjection 类型的前台服务必须在拿到授权之后才能起。
+        // 起不来就直接退出，绝不能静默降级成普通前台服务——那样 getMediaProjection 必定失败，
+        // 悬浮窗却已经挂上，用户只能反复点「启动」、反复过授权弹窗。
+        if (!startInForeground()) {
+            toast("系统拒绝后台录屏，请回主页重新点「启动」")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             "com.gomoku.assist.action.STOP" -> {
                 stopSelf()
@@ -349,21 +368,51 @@ class AssistService : Service() {
                 if (idx in list.indices) applySlotToScreen(list[idx], idx)
             }
             else -> {
-                ensurePanel()
                 val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
-                @Suppress("DEPRECATION")
-                val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA)
-                if (data != null) startCapture(code, data)
+                val data = readProjectionToken(intent)
+                if (data == null) {
+                    toast("录屏授权令牌丢失，请回主页重新点「启动」")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                ensurePanel()
+                if (!startCapture(code, data)) stopSelf()
             }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * 从启动参数里取回系统返回的授权令牌。
+     * API 33+ 的 getParcelableExtra 有类型检查，OEM 上直接取 Intent 可能返回 null 或抛
+     * BadParcelableException，所以先按 Bundle 取，再退回旧写法。
+     */
+    private fun readProjectionToken(src: Intent?): Intent? {
+        if (src == null) return null
+        try {
+            @Suppress("DEPRECATION")
+            val b = src.getParcelableExtra<Bundle>(EXTRA_DATA)
+            if (b != null) {
+                b.classLoader = Intent::class.java.classLoader
+                @Suppress("DEPRECATION")
+                val inner = b.getParcelable<Intent>(EXTRA_TOKEN)
+                if (inner != null) return inner
+            }
+        } catch (_: Throwable) {
+        }
+        return try {
+            @Suppress("DEPRECATION")
+            src.getParcelableExtra<Intent>(EXTRA_DATA)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     // ---------------- 前台通知 ----------------
 
-    private fun startInForeground() {
+    private fun startInForeground(): Boolean {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             if (nm.getNotificationChannel(CH_ID) == null) {
@@ -387,14 +436,26 @@ class AssistService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
+            return try {
                 startForeground(NOTI_ID, noti, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                true
             } catch (t: Throwable) {
-                startForeground(NOTI_ID, noti)
+                // 不能回退成不带 type 的 startForeground：那会得到一个没有录屏类型的前台服务，
+                // getMediaProjection 照样抛异常，但悬浮窗已经挂上了，用户只会陷进
+                // 「点启动 → 过授权 → 没画面 → 再点启动」的循环。
+                android.util.Log.w(
+                    "GomokuAssist",
+                    "startForeground(mediaProjection) 失败: " + t.javaClass.simpleName + " / " + t.message
+                )
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Throwable) {
+                }
+                false
             }
-        } else {
-            startForeground(NOTI_ID, noti)
         }
+        startForeground(NOTI_ID, noti)
+        return true
     }
 
     // ---------------- 录屏 ----------------
@@ -415,27 +476,54 @@ class AssistService : Service() {
         return m
     }
 
-    private fun startCapture(code: Int, data: Intent) {
-        if (projection != null) return
+    private fun startCapture(code: Int, data: Intent): Boolean {
+        if (projection != null) return true
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val proj = try {
             mpm.getMediaProjection(code, data)
         } catch (t: Throwable) {
-            toast("录屏授权已失效，请重新开始")
-            return
+            android.util.Log.w(
+                "GomokuAssist",
+                "getMediaProjection 失败: " + t.javaClass.simpleName + " / " + t.message
+            )
+            toast("录屏授权已失效，请回主页重新点「启动」")
+            return false
         }
         if (proj == null) {
-            toast("录屏授权已失效，请重新开始")
-            return
+            toast("录屏授权已失效，请回主页重新点「启动」")
+            return false
         }
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                handler.post { teardownCapture() }
+                handler.post {
+                    teardownCapture()
+                    // 系统随时可能回收录屏（拔掉共享、被系统终止、切到别的应用共享等）。
+                    // 回收后旧令牌永久失效，还留着悬浮窗只会让用户反复点「启动」反复过授权，
+                    // 所以这里直接收掉服务，把状态说清楚。
+                    toast("系统已结束录屏，请回主页重新点「启动」")
+                    stopSelf()
+                }
             }
         }, handler)
         projection = proj
-        createVirtualDisplay()
+        capturing = true
+        val ok = try {
+            createVirtualDisplay()
+            true
+        } catch (t: Throwable) {
+            android.util.Log.w(
+                "GomokuAssist",
+                "createVirtualDisplay 失败: " + t.javaClass.simpleName + " / " + t.message
+            )
+            false
+        }
+        if (!ok) {
+            teardownCapture()
+            toast("录屏启动失败，请回主页重新点「启动」")
+            return false
+        }
         setStatus("录屏已启动，请框选棋盘")
+        return true
     }
 
     // ---------------- 内置录屏（1.7.13） ----------------
@@ -619,7 +707,7 @@ class AssistService : Service() {
         val metrics = realMetrics()
         frameW = metrics.widthPixels
         frameH = metrics.heightPixels
-        val p = projection ?: return
+        val p = projection ?: throw IllegalStateException("没有可用的录屏投影")
 
         captureThread?.quitSafely()
         captureThread = HandlerThread("gomoku-capture").also { it.start() }
@@ -640,6 +728,7 @@ class AssistService : Service() {
 
     private fun teardownCapture() {
         running = false
+        capturing = false
         handler.removeCallbacks(loopRunnable)
         pendingClick?.let { handler.removeCallbacks(it) }
         pendingClick = null

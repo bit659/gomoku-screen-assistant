@@ -55,6 +55,9 @@ class MainActivity : Activity() {
     private lateinit var permOverlayBody: TextView
     private lateinit var permAccBody: TextView
 
+    /** 录屏授权请求是否在等结果：Android 14+ 每次同意只能换来一个一次性令牌，重复请求会叠弹窗 */
+    private var projPending = false
+
     /** 引擎页思考时间那三个挡位按钮 + 自定义值那行 */
     private val thinkChips = ArrayList<TextView>()
     private var thinkCustomRow: TextView? = null
@@ -1612,9 +1615,26 @@ class MainActivity : Activity() {
             }
             return
         }
+        // 已经有可用投影就不再申请：Android 14+ 每次 getMediaProjection 都要全新的用户同意，
+        // 重复点「启动」会变成反复弹授权窗。
+        if (AssistService.capturing) {
+            toast("已在录屏中，悬浮窗已经起来了")
+            return
+        }
+        // 一次只允许一个授权请求在路上，防止连点 / 多实例把弹窗堆起来
+        if (projPending) {
+            toast("正在等待录屏授权…")
+            return
+        }
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJ)
+        projPending = true
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJ)
+        } catch (t: Throwable) {
+            projPending = false
+            toast("无法打开录屏授权：${t.javaClass.simpleName}")
+        }
     }
 
     /** 状态行：就绪绿、其它白，整条一起上色 */
@@ -1712,14 +1732,23 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
             REQ_PROJ -> {
-                if (resultCode != RESULT_OK || data == null) {
+                projPending = false
+                if (resultCode != RESULT_OK) {
                     toast("未授予录屏权限")
                     return
                 }
+                val token = data
+                if (token == null) {
+                    // 个别 ROM 在「这次允许」之后仍可能回空 data，直接提示重来，绝不再自动弹一次
+                    toast("系统没有返回录屏令牌，请在主页再点一次「启动」")
+                    return
+                }
+                // 令牌装进 Bundle 再传：API 33+ 对直接塞 Intent 有类型检查，个别 ROM 上会取成 null
+                val bundle = Bundle().apply { putParcelable(AssistService.EXTRA_TOKEN, token) }
                 val i = Intent(this, AssistService::class.java).apply {
                     action = AssistService.ACTION_START
-                    putExtra(AssistService.EXTRA_CODE, resultCode)
-                    putExtra(AssistService.EXTRA_DATA, data)
+                    putExtra(AssistService.EXTRA_CODE, RESULT_OK)
+                    putExtra(AssistService.EXTRA_DATA, bundle)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
                 toast("已启动，按 Home 回游戏")
