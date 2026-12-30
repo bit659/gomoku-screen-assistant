@@ -305,6 +305,11 @@ class AppPrefs(ctx: Context) {
         get() = sp.getString("popupPackSummary", null)
         set(v) = sp.edit().putString("popupPackSummary", v).apply()
 
+    /** 导入时的原始名字（zip 文件名或文件夹名），只用来在卡片上显示「规则包：已导入 xxx」 */
+    var popupPackName: String?
+        get() = sp.getString("popupPackName", null)
+        set(v) = sp.edit().putString("popupPackName", v).apply()
+
     /**
      * 对比分辨率挡位：截屏和模板都缩到这个宽度再比。
      * 360 = 最省、480 = 推荐、540、720、0 = 屏幕原宽（最费）。
@@ -349,6 +354,24 @@ class AppPrefs(ctx: Context) {
     var popupForceScanOn: Boolean
         get() = sp.getBoolean("popupForceOn", true)
         set(v) = sp.edit().putBoolean("popupForceOn", v).apply()
+
+    /**
+     * 智能识别关闭广告（1.8.6，默认关）。
+     * 只在「启用弹窗自动处理」也开着时才生效：模板连续 2 遍没命中，就按
+     * 压暗 + 亮色卡片 + 大绿/红按钮这组特征认出插屏广告，点卡片下方空白关掉它。
+     */
+    var adAutoClose: Boolean
+        get() = sp.getBoolean("adAutoClose", false)
+        set(v) = sp.edit().putBoolean("adAutoClose", v).apply()
+
+    /**
+     * 误点广告自动返回（1.8.7，默认关）。
+     * 只在「广告识别点了一下」之后才可能触发：点完计数还是异常、而且弹窗模板连续 5 次
+     * 整包都完全对不上（最高相似度低到 AD_BACK_MISS_MAX 以下），才发一次全局返回。
+     */
+    var adBackOn: Boolean
+        get() = sp.getBoolean("adBackOn", false)
+        set(v) = sp.edit().putBoolean("adBackOn", v).apply()
 
     // ---- 棋盘几何（屏幕像素坐标，两点框选） ----
     var hasGeometry: Boolean

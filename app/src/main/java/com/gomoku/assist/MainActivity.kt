@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import androidx.documentfile.provider.DocumentFile
 import android.text.InputFilter
 import android.text.InputType
 import android.text.Spannable
@@ -365,12 +366,20 @@ class MainActivity : Activity() {
                 { prefs.popupForceScanOn = it }
             )
         )
+        popupCard.addView(switchRow("智能识别关闭广告", prefs.adAutoClose) {
+            prefs.adAutoClose = it
+            notifyPopupReload()
+            refreshAll()
+        })
+        popupCard.addView(switchRow("误点广告自动返回", prefs.adBackOn) {
+            prefs.adBackOn = it
+            refreshAll()
+        })
         popupCard.addView(note(
-            "· 触发：识别到计数异常（黑<白、黑>白+1、子数超盘）时查一遍弹窗，命中后隔 500ms 复核，两遍都对才点。\n" +
-                "· 只在悬浮窗「自动·开」时生效；局面静止超过上面设定的秒数会强制扫一次兜底。\n" +
-                "· 规则按目录名 ruleNN 的数字从小到大扫，第一条超阈值就点。\n" +
-                "· 对比分辨率 360 最省、480 是性价比拐点，720/原宽只在认不出弹窗时试；阈值 80 = 0.80，点错往上调、漏认往下调。\n" +
-                "· 规则包用 PC 版「自动化模板制作」导出的目录或 zip；APK 里不内置任何模板。"
+            "· 弹窗：计数异常就扫，命中+复核都对才点。\n" +
+                "· 广告：模板连续 2 遍没命中，就按红/绿大按钮找到并点下方空白处。\n" +
+                "· 误返回：上面两类点击后，模板连续 5 次都对不上（≤0.35）才返回。\n" +
+                "· 分辨率 480 最划算，阈值点错往上调、漏认往下调。"
         ))
         col.addView(popupCard)
 
@@ -1455,8 +1464,8 @@ class MainActivity : Activity() {
         sb.append("规则包：").append(
             when {
                 pack == null -> "未导入"
-                pack.startsWith(PopupRules.FILE_PREFIX) -> "zip 解压包"
-                else -> Uri.parse(pack).lastPathSegment ?: "外部目录"
+                prefs.popupPackName.isNullOrBlank() -> "已导入"
+                else -> "已导入 " + prefs.popupPackName
             }
         )
         val sum = prefs.popupPackSummary
@@ -1493,6 +1502,8 @@ class MainActivity : Activity() {
     private fun importPopupPack(uri: Uri, zip: Boolean) {
         prefs.popupPackSummary = "加载中"
         refreshAll()
+        // 趁 uri 还没失效先把名字取出来：zip 是文件名，文件夹是目录名
+        val displayName = if (zip) displayNameOf(uri) else folderNameOf(uri)
         Thread {
             try {
                 val spec = if (zip) {
@@ -1506,6 +1517,7 @@ class MainActivity : Activity() {
                 pack.release()
                 prefs.popupPackUri = spec
                 prefs.popupPackSummary = sum
+                prefs.popupPackName = displayName
                 notifyPopupReload()
                 runOnUiThread {
                     refreshAll()
@@ -1521,9 +1533,29 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    /** 取 SAF 文档的显示名（含扩展名） */
+    private fun displayNameOf(uri: Uri): String? {
+        runCatching {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) {
+                    val n = c.getString(idx)
+                    if (!n.isNullOrBlank()) return n
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+    }
+
+    /** 取所选目录的显示名 */
+    private fun folderNameOf(uri: Uri): String? =
+        runCatching { DocumentFile.fromTreeUri(this, uri)?.name }.getOrNull()
+            ?: uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')
+
     private fun clearPopupPack() {
         prefs.popupPackUri = null
         prefs.popupPackSummary = null
+        prefs.popupPackName = null
         notifyPopupReload()
         refreshAll()
         toast("已清除规则包")

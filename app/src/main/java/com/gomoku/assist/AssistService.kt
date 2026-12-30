@@ -141,6 +141,37 @@ class AssistService : Service() {
         /** 弹窗相关状态没结束时，持续要求出帧的时间窗（不然静态弹窗会被帧差跳过挡到 5 秒兜底采样） */
         private const val POPUP_KEEP_FRAME_MS = 2500L
 
+        /** 智能关闭广告：模板连续这么多遍没命中才启动广告识别 */
+        private const val AD_TRIGGER_MISS = 2
+        /** 广告识别出结果后隔这么久再看一帧复核（广告里是动态视频，只比卡片/按钮有没有明显变化） */
+        private const val AD_RECHECK_MS = 400L
+        /** 点完广告这么久内不再识别，避免同一个没关掉的广告被连点 */
+        private const val AD_CLICK_COOLDOWN_MS = 5000L
+        /** 认了一帧但不是广告形态：这么久内不重复烧一遍全屏扫描 */
+        private const val AD_MISS_COOLDOWN_MS = 1500L
+        /**
+         * 误点检测：**弹窗模板的点击**和**广告识别的点击**都会把这条链路重新武装一遍，
+         * 收尾只有三条（正常下棋落子、确认按钮从不武装，所以不会被牵连）：
+         *   ① 出现「计数正常」→ 没误点，解除；
+         *   ② 计数还异常，但模板按滑条阈值命中、而且 500ms 复核也命中 → 没误点
+         *      （复核那步点下去会重新武装）；
+         *   ③ 计数一直异常，而整包模板连续 [AD_BACK_MISS_COUNT] 次最高相似度都 ≤ [AD_BACK_MISS_MAX]
+         *      → 判误点，发一次全局返回。
+         * 只命中一下、复核没过的算「还没通过」：失败计数清零，但继续查。
+         */
+        private const val AD_BACK_MISS_COUNT = 5
+        /**
+         * 「完全对不上」的上限：整包最高相似度低于它就当这一轮是零命中。
+         *
+         * 实测（testpho/广告 7 张真实广告截图 × 8 条规则）：最高相似度落在 0.44~0.73，
+         * 拿正常棋盘去扫也在 0.5 左右——所以写成「== 0」永远不会触发。
+         * 现在取 0.35：比「相似度不够」严得多（滑条阈值 0.67，PC 建议 0.8），但仍是能碰到的数值带。
+         * 如果实测发现触发不了，把这个值往上调（调到 0.8 就退化成「连续 5 次整包全灭」）。
+         */
+        private const val AD_BACK_MISS_MAX = 0.35f
+        /** 点完这么久内没出现「计数正常」就不再自动返回，避免很久以后误按返回 */
+        private const val AD_BACK_WINDOW_MS = 30000L
+
         fun updateStatus(text: String) {
             lastStatus = text
         }
@@ -279,6 +310,22 @@ class AssistService : Service() {
     private var popupSkipUntil = 0L
     /** 命中的规则和分数，状态行显示用 */
     private var popupHitText = ""
+    // ---- 智能识别关闭广告（1.8.6）：模板连续失配后的兜底 ----
+    /** 模板连续几遍没命中（命中任何一条就清零） */
+    private var popupMissStreak = 0
+    /** 已经认到、正在等第二帧复核的广告候选 */
+    private var adPending: AdDetector.Hit? = null
+    private var adPendingAt = 0L
+    /** 复核那遍发现广告还在变，允许换一帧再比一次 */
+    private var adRecheckFails = 0
+    /** 点过广告后这段时间内不再识别，避免同一个广告被连点 */
+    private var adCooldownUntil = 0L
+    // ---- 误点广告自动返回（1.8.7）----
+    /** 刚通过广告识别点过一下、还没等到「计数正常」：这段窗口内才可能发返回 */
+    private var adBackArmed = false
+    private var adBackArmedAt = 0L
+    /** 连续几轮整包模板完全没对上 */
+    private var adBackMissStreak = 0
     private var rapfi: RapfiEngine? = null
     /** 执色复核：连续多少帧一致才认定换边 */
     private var sideCandidate: Byte = 0
@@ -1197,6 +1244,14 @@ class AssistService : Service() {
         popupPendingAt = 0L
         popupNeedFrameUntil = 0L
         popupSkipUntil = 0L
+        popupMissStreak = 0
+        adPending = null
+        adPendingAt = 0L
+        adRecheckFails = 0
+        adCooldownUntil = 0L
+        adBackArmed = false
+        adBackArmedAt = 0L
+        adBackMissStreak = 0
     }
 
     /**
@@ -1250,8 +1305,10 @@ class AssistService : Service() {
      */
     private fun popupTick(frame: Mat, anomaly: Boolean): Boolean {
         if (!prefs.popupEnabled) return false
-        val pack = ensurePopupPack() ?: return false
-        if (pack.rules.isEmpty()) return false
+        // 没导规则包时模板这边没法扫，但「智能识别关闭广告」照样能兜底
+        val pack = ensurePopupPack()
+        val rules = pack?.rules ?: emptyList()
+        if (rules.isEmpty() && !prefs.adAutoClose) return false
         val now = SystemClock.uptimeMillis()
         if (now < popupSkipUntil) return false
         if (!CapService.isReady()) {
@@ -1262,12 +1319,27 @@ class AssistService : Service() {
         val idleForce = prefs.popupForceScanOn &&
             now - popupLastBoardChangeAt >= prefs.popupForceScanSec * 1000L &&
             now - popupLastScanAt >= 2000L
-        // 计数异常 / 有规则在等复核 / 序列没走完 / 兜底超时：这几种都要继续要帧
-        if (!anomaly && popupActiveRule == null && popupPendingId == null && !idleForce) return false
+        // 计数恢复正常 = 广告确实关掉了、画面回到棋盘：误点返回这条链路就地解除
+        if (!anomaly && adBackArmed) {
+            adBackArmed = false
+            adBackMissStreak = 0
+        }
+        // 计数异常 / 有规则在等复核 / 序列没走完 / 兜底超时 / 广告在等第二帧：这几种都要继续要帧
+        if (!anomaly && popupActiveRule == null && popupPendingId == null && !idleForce && adPending == null) {
+            return false
+        }
         popupNeedFrameUntil = now + POPUP_KEEP_FRAME_MS
 
+        // 广告兜底跑在模板扫描前面：模板这条链路已经在连续失配了，广告这条要么复核、要么点
+        if (prefs.adAutoClose && adTick(frame, now)) return true
+
+        if (rules.isEmpty()) {
+            if (prefs.adAutoClose) popupMissStreak++
+            return false
+        }
+
         val compareW = popupCompareWidthFor(frame.cols())
-        val gray32 = try {
+        val prep = try {
             PopupMatcher.prepare(frame, compareW)
         } catch (t: Throwable) {
             return false
@@ -1276,7 +1348,7 @@ class AssistService : Service() {
         try {
             // 每一遍都是「按 order 升序整包扫一遍，命中即停」，不是只复核上一遍那条
             val res = PopupMatcher.scan(
-                pack.rules, gray32, compareW,
+                rules, prep,
                 prefs.popupThreshold, prefs.popupMultiScale, prefs.popupScaleHint,
                 prefs.popupDimCheck, prefs.popupDimRatio
             )
@@ -1295,9 +1367,57 @@ class AssistService : Service() {
                         "「${res.blockedName}」像 ${(res.blockedScore * 100).toInt()}% 但画面被压暗" +
                             "（亮度 ${(res.blockedBright * 100).toInt()}%），判被遮挡，跳过"
                     )
+                } else if (res.gateName.isNotEmpty() && res.gateScore >= prefs.popupThreshold) {
+                    // 灰度像、颜色不像：多半是白底广告卡冒充彩色按钮模板，写出来免得像「什么都没扫到」
+                    setPopupNote(
+                        "「${res.gateName}」灰度像 ${(res.gateScore * 100).toInt()}%，" +
+                            "但色度只有 ${(res.gateCorr * 100).toInt()}%（门槛 50%），判不是它，跳过"
+                    )
+                }
+                // 模板这条链路连续失配计数：攒够 2 遍，下一帧就换「智能识别关闭广告」兜底
+                if (prefs.adAutoClose) {
+                    popupMissStreak++
+                    if (popupMissStreak >= AD_TRIGGER_MISS && adPending == null && now >= adCooldownUntil &&
+                        !(res.blocked && res.blockedScore >= prefs.popupThreshold)
+                    ) {
+                        // 状态行先写一句，真正识别在下一遍 adTick 里做，省一帧算力
+                        setPopupNote("模板 $popupMissStreak 遍没命中，下一帧试广告识别")
+                    }
+                }
+                // 误点广告自动返回：点完广告、计数一直异常，且整包模板连续多轮「完全对不上」
+                if (prefs.adBackOn && adBackArmed) {
+                    if (now - adBackArmedAt > AD_BACK_WINDOW_MS) {
+                        // 窗口过了还没恢复正常：放弃，不再随意按返回
+                        adBackArmed = false
+                        adBackMissStreak = 0
+                    } else {
+                        val top = Math.max(res.bestScore, res.blockedScore)
+                        if (top <= AD_BACK_MISS_MAX) adBackMissStreak++ else adBackMissStreak = 0
+                        if (adBackMissStreak >= AD_BACK_MISS_COUNT) {
+                            val okBack = CapService.back()
+                            adBackArmed = false
+                            adBackMissStreak = 0
+                            popupMissStreak = 0
+                            adCooldownUntil = now + AD_CLICK_COOLDOWN_MS
+                            clickNotBefore = now + 800L
+                            lastResult = null
+                            setPopupNote(
+                                if (okBack) "整包模板连续 $AD_BACK_MISS_COUNT 次全没对上，判误点（点到别的页面了），已返回"
+                                else "误点返回失败（无障碍断了）"
+                            )
+                            handler.post { forceNextScan() }
+                            return true
+                        }
+                        if (adBackMissStreak > 0) {
+                            setPopupNote("点完还没回到正常：模板全没对上 $adBackMissStreak/$AD_BACK_MISS_COUNT（最高 ${(top * 100).toInt()}%）")
+                        }
+                    }
                 }
                 return false
             }
+            popupMissStreak = 0
+            // 认到一下不等于「没误点」：复核过不了还得接着查，所以这里不解除误点检测，只把失败计数清零
+            adBackMissStreak = 0
 
             // 记住这次是缩多少才认出来的，下一遍先用这一档，省两趟扫描
             if (Math.abs(prefs.popupScaleHint - hit.multi) > 0.004f) {
@@ -1337,7 +1457,7 @@ class AssistService : Service() {
                 popupSkipUntil = now + POPUP_RESCAN_GAP_MS
                 return false
             }
-            val pt = PopupMatcher.screenPoint(rule, rule.clicks[idx], hit, compareW, frame.cols())
+            val pt = PopupMatcher.screenPoint(rule, rule.clicks[idx], hit, prep.width, frame.cols())
             val ok = tapGame(pt.first, pt.second)
             popupClickIndex = idx + 1
             // 下一步要在 500ms 后重新走「两遍确认」，不能拿着上一遍的结论直接点
@@ -1357,10 +1477,109 @@ class AssistService : Service() {
             clickNotBefore = now + 600L
             lastResult = null
             handler.post { forceNextScan() }
+            // 弹窗模板这边点了一下，也开始查「是不是点进别的页面了」——和广告识别点完一样处理
+            if (ok && prefs.adBackOn) {
+                adBackArmed = true
+                adBackArmedAt = now
+                adBackMissStreak = 0
+            }
             return true
         } finally {
-            gray32.release()
+            prep.release()
         }
+    }
+
+    /**
+     * 智能识别关闭广告（1.8.6）。
+     *
+     * 只在「启用弹窗自动处理 + 智能识别关闭广告」都开着时进来，触发条件是模板连续
+     * AD_TRIGGER_MISS 遍没命中。单帧只看三件事（都跟具体广告无关）：
+     *   ① 四周被压暗（边带中位灰度 ≤ 95）
+     *   ② 中间一块明显更亮的卡片
+     *   ③ 卡片下方有个够大的绿/红实心按钮条（宽 ≥45% 屏宽、高 3%~8%、长宽比 ≥4）
+     *
+     * 认到后不马上点：隔 AD_RECHECK_MS 再看一帧，只要求「亮色卡片区域没有明显变化」
+     * （广告里是动态视频，不比对像素）。稳了才点——坐标取「卡片下方空白区域长方形的
+     * 正中间」，那一块是压暗层，插屏普遍认「点 scrim 即关闭」，不用去找叉。
+     *
+     * 点完就交回正常流程：计数正常就继续跑；计数异常 → 模板匹配；模板再连续 2 遍失配
+     * → 又来一轮。点完的「误点检测」见 [AD_BACK_MISS_COUNT] 那组常量与 popupTick 里的实现。
+     */
+    private fun adTick(frame: Mat, now: Long): Boolean {
+        val pending = adPending
+        if (pending != null) {
+            val waited = now - adPendingAt
+            if (waited < AD_RECHECK_MS) {
+                popupSkipUntil = now + (AD_RECHECK_MS - waited) + 20L
+                return false
+            }
+            val again = try {
+                AdDetector.detect(frame)
+            } catch (t: Throwable) {
+                null
+            }
+            if (again == null) {
+                adPending = null
+                adRecheckFails = 0
+                popupMissStreak = 0
+                popupSkipUntil = now + POPUP_RESCAN_GAP_MS
+                setPopupNote("广告形态已经消失，继续正常识别")
+                return false
+            }
+            // 还在变（视频换镜头）就换这一帧再等一轮；两轮都对不上就按当前这帧点
+            if (!AdDetector.sameAd(pending, again) && adRecheckFails < 1) {
+                adRecheckFails++
+                adPending = again
+                adPendingAt = now
+                popupSkipUntil = now + AD_RECHECK_MS + 20L
+                setPopupNote("广告画面还在变，再看一帧")
+                return false
+            }
+            val ok = tapGame(again.clickX.toFloat(), again.clickY.toFloat())
+            val kindText = if (again.kind == "green") "绿" else "红"
+            adPending = null
+            adRecheckFails = 0
+            popupMissStreak = 0
+            adCooldownUntil = now + AD_CLICK_COOLDOWN_MS
+            popupSkipUntil = now + POPUP_RESCAN_GAP_MS
+            // 点成功就记一笔「等它回棋盘」：30 秒内要是计数一直异常、模板又整包对不上，就自动返回
+            if (ok && prefs.adBackOn) {
+                adBackArmed = true
+                adBackArmedAt = now
+                adBackMissStreak = 0
+            }
+            setPopupNote(
+                if (ok) "智能关闭广告（${kindText}按钮）：点下方空白 (${again.clickX}, ${again.clickY})"
+                else "智能关闭广告：点击失败（无障碍断了）"
+            )
+            clickNotBefore = now + 800L
+            lastResult = null
+            handler.post { forceNextScan() }
+            return true
+        }
+
+        if (now < adCooldownUntil) return false
+        if (popupMissStreak < AD_TRIGGER_MISS) return false
+
+        val hit = try {
+            AdDetector.detect(frame)
+        } catch (t: Throwable) {
+            null
+        }
+        popupMissStreak = 0
+        if (hit == null) {
+            adCooldownUntil = now + AD_MISS_COOLDOWN_MS
+            popupSkipUntil = now + POPUP_RESCAN_GAP_MS
+            setPopupNote("模板 $AD_TRIGGER_MISS 遍没命中，画面也不是「压暗+亮卡片+绿/红按钮」的广告")
+            return false
+        }
+        adPending = hit
+        adPendingAt = now
+        adRecheckFails = 0
+        popupSkipUntil = now + AD_RECHECK_MS + 20L
+        val kindText = if (hit.kind == "green") "绿" else "红"
+        setPopupNote("疑似插屏广告（${kindText}按钮 ${(hit.widthRatio * 100).toInt()}% 屏宽），${AD_RECHECK_MS}ms 后复核")
+        return false
     }
 
     /**

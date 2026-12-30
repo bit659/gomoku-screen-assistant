@@ -21,6 +21,17 @@ class CapService : AccessibilityService() {
         /** 在屏幕坐标 (x,y) 注入一次短促点击 */
         fun tapAt(x: Float, y: Float): Boolean = strokeAt(listOf(x to y), 40L)
 
+        /** 全局「返回」：误点进广告落地页时退回来（v1.8.7） */
+        fun back(): Boolean {
+            val s = inst ?: return false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN) return false
+            return try {
+                s.performGlobalAction(GLOBAL_ACTION_BACK)
+            } catch (t: Throwable) {
+                false
+            }
+        }
+
         fun strokeAt(points: List<Pair<Float, Float>>, durationMs: Long): Boolean {
             val s = inst ?: return false
             if (points.isEmpty()) return false

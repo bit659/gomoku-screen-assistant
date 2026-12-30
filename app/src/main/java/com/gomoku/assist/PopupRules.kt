@@ -3,6 +3,7 @@ package com.gomoku.assist
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -11,6 +12,9 @@ import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDouble
+import org.opencv.core.MatOfFloat
+import org.opencv.core.MatOfInt
+import org.opencv.core.Rect
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.io.File
@@ -57,6 +61,15 @@ class PopupRule(
     /** 模板自身的平均灰度 / 标准差，用来判「命中区是不是被蒙层压暗了」 */
     val tplMean: Float,
     val tplStd: Float,
+    /**
+     * 模板的色度网格（Lab 的 a*、b*，固定 48 宽），导入时算一次。
+     * 灰度 NCC 只看亮暗花纹，会把「白色广告卡」当成「两个金色按钮」；命中后再比一次
+     * 「颜色长在哪个位置」就能分开，而且对整体偏色/降饱和不敏感。
+     */
+    val chromaW: Int,
+    val chromaH: Int,
+    val chromaA: FloatArray,
+    val chromaB: FloatArray,
 ) {
     val steps: Int get() = clicks.size
 
@@ -188,9 +201,12 @@ object PopupRules {
             ?: return null
         val bytes = src.read(imgName) ?: return null
         val bmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() ?: return null
+        var chroma = PopupMatcher.Chroma(PopupMatcher.CHROMA_W, 8, FloatArray(0), FloatArray(0))
         val template = try {
             val rgba = Mat()
             Utils.bitmapToMat(bmp, rgba)
+            // 色度网格趁这儿一起算掉：之后 template 只剩灰度，颜色就没了
+            chroma = runCatching { PopupMatcher.chromaOfRgba(rgba) }.getOrDefault(chroma)
             val g8 = Mat()
             Imgproc.cvtColor(rgba, g8, Imgproc.COLOR_RGBA2GRAY)
             rgba.release()
@@ -264,6 +280,10 @@ object PopupRules {
             template = template,
             tplMean = tplMean,
             tplStd = tplStd,
+            chromaW = chroma.w,
+            chromaH = chroma.h,
+            chromaA = chroma.a,
+            chromaB = chroma.b,
         )
     }
 
@@ -339,6 +359,19 @@ object PopupMatcher {
     /** 对比度比低于它就算被半透明蒙层盖住了 */
     const val DIM_CONTRAST_MIN = 0.60f
 
+    /** 色度网格宽度：模板和命中区都降到这个宽度再来比，够用且开销恒定 */
+    const val CHROMA_W = 48
+
+    /**
+     * 颜色门下限：命中区与模板在 Lab a* 与 b* 上的「空间相关度」不到这个数就当「颜色长错地方」。
+     *
+     * 实测（广告 8 例 × 13 条规则、真弹窗 13 条 × 6 种偏色扰动）：
+     *   广告误命中 -0.47 ~ 0.35（最高 0.35）
+     *   真弹窗     0.770 ~ 0.985（最低 0.77，含暖/冷偏色、降饱和、压暗、夜览）
+     * 取 0.5，两边各留 0.15 以上。
+     */
+    const val COLOR_GATE_MIN = 0.50f
+
     /** 多尺度候选倍率：模板跟实际画面差一圈时用 */
     private val LADDER = floatArrayOf(0.94f, 1.0f, 1.06f)
 
@@ -363,8 +396,18 @@ object PopupMatcher {
         val blockedScore: Float,
         val blockedBright: Float,
         val blockedContrast: Float,
+        /**
+         * 整包最高原始相似度：不设阈值、不管压暗，纯粹「最像的那一条有多像」。
+         * 用来判「模板完全没对上」——插屏广告/广告落地页上这个值会掉到很低。
+         */
+        var bestScore: Float = 0f,
     ) {
         val blocked: Boolean get() = rule == null && blockedScore > 0f
+
+        /** 灰度过了、被颜色门判掉的最强候选，只用来写状态提示 */
+        var gateName: String = ""
+        var gateScore: Float = 0f
+        var gateCorr: Float = 0f
     }
 
     private class RuleBest(
@@ -372,26 +415,44 @@ object PopupMatcher {
         val blockedScore: Float,
         val blockedBright: Float,
         val blockedContrast: Float,
+        val bestScore: Float,
     )
 
-    /** 把整帧缩到 compareW 宽、转 CV_32F 灰度。调用方负责 release。 */
-    fun prepare(frame: Mat, compareW: Int): Mat {
+    /**
+     * prepare 的结果：灰度 CV_32F（给 matchTemplate）+ 同尺寸彩色 CV_8UC3/RGB（给颜色校验）。
+     * 一次 resize 出两份，避免为了颜色再缩一遍整帧。
+     */
+    class Prepared(
+        val gray32: Mat,
+        val color: Mat,
+        val width: Int,
+        val height: Int,
+    ) {
+        fun release() {
+            gray32.release()
+            color.release()
+        }
+    }
+
+    /** 把整帧缩到 compareW 宽、转 CV_32F 灰度 + 留一份彩色。调用方负责 release。 */
+    fun prepare(frame: Mat, compareW: Int): Prepared {
         val w = compareW.coerceIn(64, frame.cols())
         val scale = w.toDouble() / frame.cols()
         val h = Math.max(16, Math.round(frame.rows() * scale).toInt())
         val small = Mat()
         Imgproc.resize(frame, small, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+        val color = small.clone()
         val g8 = Mat()
         Imgproc.cvtColor(small, g8, Imgproc.COLOR_RGB2GRAY)
         small.release()
         val g32 = Mat()
         g8.convertTo(g32, CvType.CV_32F)
         g8.release()
-        return g32
+        return Prepared(g32, color, w, h)
     }
 
     /**
-     * 整包扫描：按 order 升序，第一条 ≥ 阈值的就用它，后面的不看。
+     * 整包扫描：按 order 升序，第一条 ≥ 阈值、且颜色也过得去的就用它，后面的不看。
      *
      * 分两趟，为的是把钱花在刀口上：
      *  ① 先用「上次认出来用的倍率」扫一整包（多数情况一趟命中，等于没多花开销）；
@@ -399,8 +460,7 @@ object PopupMatcher {
      */
     fun scan(
         rules: List<PopupRule>,
-        gray32: Mat,
-        compareW: Int,
+        prep: Prepared,
         threshold: Float,
         multiScale: Boolean,
         scaleHint: Float,
@@ -408,19 +468,21 @@ object PopupMatcher {
         dimRatio: Float,
     ): ScanResult {
         val hint = if (scaleHint in 0.90f..1.10f) scaleHint else 1.0f
-        val quick = scanLadder(rules, gray32, compareW, threshold, floatArrayOf(hint), dimCheck, dimRatio)
+        val quick = scanLadder(rules, prep, threshold, floatArrayOf(hint), dimCheck, dimRatio)
         if (quick.rule != null || !multiScale) return quick
         val rest = LADDER.filter { Math.abs(it - hint) > 0.004f }.toFloatArray()
         if (rest.isEmpty()) return quick
-        val more = scanLadder(rules, gray32, compareW, threshold, rest, dimCheck, dimRatio)
+        val more = scanLadder(rules, prep, threshold, rest, dimCheck, dimRatio)
         if (more.rule != null) return more
-        return if (more.blockedScore >= quick.blockedScore) more else quick
+        val pick = if (more.blockedScore >= quick.blockedScore) more else quick
+        // 两趟都空手：最高原始相似度取两趟的较大值
+        pick.bestScore = Math.max(quick.bestScore, more.bestScore)
+        return pick
     }
 
     private fun scanLadder(
         rules: List<PopupRule>,
-        gray32: Mat,
-        compareW: Int,
+        prep: Prepared,
         threshold: Float,
         scales: FloatArray,
         dimCheck: Boolean,
@@ -430,8 +492,13 @@ object PopupMatcher {
         var blockedScore = 0f
         var blockedBright = 0f
         var blockedContrast = 0f
+        var topScore = 0f
+        var gateName = ""
+        var gateScore = 0f
+        var gateCorr = 0f
         for (r in rules) {
-            val best = matchRule(r, gray32, compareW, scales, dimCheck, dimRatio)
+            val best = matchRule(r, prep.gray32, prep.width, scales, dimCheck, dimRatio)
+            if (best.bestScore > topScore) topScore = best.bestScore
             if (best.blockedScore > blockedScore) {
                 blockedScore = best.blockedScore
                 blockedBright = best.blockedBright
@@ -439,9 +506,154 @@ object PopupMatcher {
                 blockedName = r.name
             }
             val h = best.hit ?: continue
-            if (h.score >= threshold) return ScanResult(r, h, "", 0f, 0f, 0f)
+            if (h.score < threshold) continue
+            // 灰度过了还得颜色过得去：白底广告卡能把「两个金色按钮」对到 73%，颜色一对就露馅
+            val corr = colorCorr(r, prep.color, h)
+            if (corr < COLOR_GATE_MIN) {
+                if (h.score > gateScore) {
+                    gateScore = h.score
+                    gateName = r.name
+                    gateCorr = corr
+                }
+                continue
+            }
+            return ScanResult(r, h, "", 0f, 0f, 0f, topScore)
         }
-        return ScanResult(null, null, blockedName, blockedScore, blockedBright, blockedContrast)
+        val miss = ScanResult(null, null, blockedName, blockedScore, blockedBright, blockedContrast, topScore)
+        miss.gateName = gateName
+        miss.gateScore = gateScore
+        miss.gateCorr = gateCorr
+        return miss
+    }
+
+    /**
+     * 颜色门：命中区与模板在 Lab a* 与 b* 上的空间相关度（-1~1），取两通道的较小值。
+     *
+     * 为什么不用颜色直方图：直方图只管「用了哪些颜色、各占多少」，不管颜色长在哪，
+     * 而且对整体偏色极其敏感——实测同一张真弹窗，加一层暖色/降饱和，H/S 相关度就从
+     * 0.99 掉到 0.0；反过来白色广告卡它会误命中 0.086，两边根本没法用一条门槛切开。
+     *
+     * 改成「同一位置上逐像素的色度相关度」：白卡+一个绿按钮 vs 两块金橙按钮，
+     * 色度图样完全不同，广告判得很低；而整体偏色只相当于给 a* 与 b* 加常数偏移，
+     * 归一化后互相抵消，真弹窗依然很高。
+     *
+     * ROI 越界/为空/算错一律放行（宁可放过，不因为一次算错把正常弹窗漏掉），但会打日志。
+     */
+    private fun colorCorr(rule: PopupRule, color: Mat, hit: Hit): Float {
+        if (!Cv.ok || color.empty()) return 1f
+        if (rule.chromaA.isEmpty() || rule.chromaB.isEmpty()) return 1f
+        val s = hit.scale
+        if (s <= 0f) return 1f
+        val tw = Math.round(rule.template.cols() * s).coerceAtLeast(8)
+        val th = Math.round(rule.template.rows() * s).coerceAtLeast(8)
+        if (hit.locX < 0 || hit.locY < 0 ||
+            hit.locX + tw > color.cols() || hit.locY + th > color.rows()
+        ) return 1f
+        val roi = Mat(color, Rect(hit.locX, hit.locY, tw, th))
+        val grid = Mat()
+        val grid32 = Mat()
+        val lab = Mat()
+        try {
+            Imgproc.resize(
+                roi, grid, Size(rule.chromaW.toDouble(), rule.chromaH.toDouble()),
+                0.0, 0.0, Imgproc.INTER_AREA
+            )
+            grid.convertTo(grid32, CvType.CV_32F, 1.0 / 255.0)
+            Imgproc.cvtColor(grid32, lab, Imgproc.COLOR_RGB2Lab)
+            val n = rule.chromaW * rule.chromaH
+            val buf = FloatArray(n * 3)
+            lab.get(0, 0, buf)
+            val ra = FloatArray(n)
+            val rb = FloatArray(n)
+            for (i in 0 until n) {
+                ra[i] = buf[i * 3 + 1]
+                rb[i] = buf[i * 3 + 2]
+            }
+            val ca = ncc(ra, rule.chromaA)
+            val cb = ncc(rb, rule.chromaB)
+            return Math.min(ca, cb)
+        } catch (t: Throwable) {
+            Log.w("GomokuAssist", "颜色门算错，按放行处理: " + t.message)
+            return 1f
+        } finally {
+            roi.release()
+            grid.release()
+            grid32.release()
+            lab.release()
+        }
+    }
+
+    /** 零均值归一化互相关：只看「起伏的图样像不像」，对常数偏移和整体缩放免疫 */
+    private fun ncc(x: FloatArray, y: FloatArray): Float {
+        val n = Math.min(x.size, y.size)
+        if (n <= 1) return 0f
+        var sx = 0.0
+        var sy = 0.0
+        var sxx = 0.0
+        var syy = 0.0
+        var sxy = 0.0
+        for (i in 0 until n) {
+            val a = x[i].toDouble()
+            val b = y[i].toDouble()
+            sx += a
+            sy += b
+            sxx += a * a
+            syy += b * b
+            sxy += a * b
+        }
+        val vx = sxx - sx * sx / n
+        val vy = syy - sy * sy / n
+        if (vx <= 1e-6 || vy <= 1e-6) return 0f
+        val r = (sxy - sx * sy / n) / Math.sqrt(vx * vy)
+        if (r.isNaN()) return 0f
+        return r.toFloat()
+    }
+
+    /** 色度网格：a*、b* 两个 FloatArray（长度 w*h，行优先） */
+    class Chroma(val w: Int, val h: Int, val a: FloatArray, val b: FloatArray)
+
+    /** RGBA（模板 Bitmap）→ 色度网格，导入时算一次 */
+    fun chromaOfRgba(rgba: Mat): Chroma {
+        val rgb = Mat()
+        try {
+            Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+            return chromaOfRgb(rgb)
+        } catch (t: Throwable) {
+            return Chroma(CHROMA_W, 8, FloatArray(0), FloatArray(0))
+        } finally {
+            rgb.release()
+        }
+    }
+
+    /** RGB → 固定 48 宽的 Lab 色度网格（a*、b*） */
+    fun chromaOfRgb(rgb: Mat): Chroma {
+        if (!Cv.ok || rgb.empty()) return Chroma(CHROMA_W, 8, FloatArray(0), FloatArray(0))
+        val w = CHROMA_W
+        val h = Math.max(8, Math.round(w.toFloat() * rgb.rows() / rgb.cols().coerceAtLeast(1)).toInt())
+        val grid = Mat()
+        val grid32 = Mat()
+        val lab = Mat()
+        try {
+            Imgproc.resize(rgb, grid, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            grid.convertTo(grid32, CvType.CV_32F, 1.0 / 255.0)
+            Imgproc.cvtColor(grid32, lab, Imgproc.COLOR_RGB2Lab)
+            val n = w * h
+            val buf = FloatArray(n * 3)
+            lab.get(0, 0, buf)
+            val a = FloatArray(n)
+            val b = FloatArray(n)
+            for (i in 0 until n) {
+                a[i] = buf[i * 3 + 1]
+                b[i] = buf[i * 3 + 2]
+            }
+            return Chroma(w, h, a, b)
+        } catch (t: Throwable) {
+            return Chroma(w, h, FloatArray(0), FloatArray(0))
+        } finally {
+            grid.release()
+            grid32.release()
+            lab.release()
+        }
     }
 
     /** 单条规则在给定倍率上匹配，取「没被判遮挡」的最高分 */
@@ -453,12 +665,13 @@ object PopupMatcher {
         dimCheck: Boolean,
         dimRatio: Float,
     ): RuleBest {
-        if (!Cv.ok || gray32.empty() || rule.template.empty()) return RuleBest(null, 0f, 0f, 0f)
+        if (!Cv.ok || gray32.empty() || rule.template.empty()) return RuleBest(null, 0f, 0f, 0f, 0f)
         val base = compareW.toFloat() / rule.srcW.coerceAtLeast(8f)
         var best: Hit? = null
         var blockedScore = 0f
         var blockedBright = 0f
         var blockedContrast = 0f
+        var topScore = 0f
         for (m in scales) {
             val s = base * m
             if (s <= 0f) continue
@@ -480,6 +693,7 @@ object PopupMatcher {
                 val lx = mm.maxLoc.x.toInt()
                 val ly = mm.maxLoc.y.toInt()
                 val score = mm.maxVal.toFloat()
+                if (score > topScore) topScore = score
 
                 // 命中区的亮度 / 对比度跟模板比：被弹窗蒙层压暗过的背景会明显偏低
                 var bright = 1f
@@ -519,7 +733,7 @@ object PopupMatcher {
                 res.release()
             }
         }
-        return RuleBest(best, blockedScore, blockedBright, blockedContrast)
+        return RuleBest(best, blockedScore, blockedBright, blockedContrast, topScore)
     }
 
     /**
