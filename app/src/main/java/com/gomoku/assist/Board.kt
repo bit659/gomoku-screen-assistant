@@ -38,6 +38,16 @@ class BoardResult(val n: Int) {
     val board = ByteArray(n * n) { C.EMPTY }
     val conf = FloatArray(n * n)
 
+    /** 这一帧有多少格置信度低于级联阈值、本来要送模板兜底 */
+    var fallbackCells = 0
+
+    /** 兜底格数超限、这一帧判定为「棋盘被遮挡/不可信」，模板兜底整批跳过 */
+    var occluded = false
+
+    /** 颜色判读耗时（含灰度/HSV 转换）、模板兜底耗时，均毫秒 */
+    var colorMs = 0L
+    var tplMs = 0L
+
     operator fun get(r: Int, c: Int): Byte = board[r * n + c]
 
     fun blackCount(): Int = board.count { it == C.BLACK }
@@ -53,6 +63,10 @@ class BoardResult(val n: Int) {
         val r = BoardResult(n)
         System.arraycopy(board, 0, r.board, 0, board.size)
         System.arraycopy(conf, 0, r.conf, 0, conf.size)
+        r.fallbackCells = fallbackCells
+        r.occluded = occluded
+        r.colorMs = colorMs
+        r.tplMs = tplMs
         return r
     }
 

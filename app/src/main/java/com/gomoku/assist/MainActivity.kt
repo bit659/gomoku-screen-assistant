@@ -330,8 +330,11 @@ class MainActivity : Activity() {
         popupCard.addView(action("清除已导入的规则包", 0xFF5A2A2A.toInt()) { clearPopupPack() })
 
         popupCard.addView(label("对比分辨率（模板和截屏缩到同一宽度再比）"))
-        val popupWidths = listOf(360, 480, 540, 720, 0)
-        val popupWidthLabels = listOf("360 宽（最省）", "480 宽（推荐）", "540 宽", "720 宽", "屏幕原宽（最费）")
+        val popupWidths = listOf(180, 240, 360, 480, 540, 720, 0)
+        val popupWidthLabels = listOf(
+            "180 宽（最省）", "240 宽", "360 宽（推荐）",
+            "480 宽", "540 宽", "720 宽", "屏幕原宽（最费）"
+        )
         popupCard.addView(
             dropdownRow(
                 "对比分辨率",
@@ -379,7 +382,7 @@ class MainActivity : Activity() {
             "· 弹窗：计数异常就扫，命中+复核都对才点。\n" +
                 "· 广告：模板连续 2 遍没命中，就按红/绿大按钮找到并点下方空白处。\n" +
                 "· 误返回：上面两类点击后，模板连续 5 次都对不上（≤0.35）才返回。\n" +
-                "· 分辨率 480 最划算，阈值点错往上调、漏认往下调。"
+                "· 分辨率 180 最省、360 最稳；阈值点错往上调、漏认往下调。"
         ))
         col.addView(popupCard)
 
@@ -829,7 +832,7 @@ class MainActivity : Activity() {
         val about = card()
         about.addView(sectionTitle("关于"))
         about.addView(note(
-            "五子棋助手 v${BuildConfig.VERSION_NAME}\n" +
+            "五子棋助手 v1.8.17\n" +
                 "· 识别：模板匹配 / 颜色阈值 / 混合三种模式，内置 4 套参照图包（达人 / 大师 / 竞技 / 无暇），也可导入自己导出的。\n" +
                 "· 引擎：内置 Rapfi 强引擎（arm64），可选内置快棋；线程、思考时间、搜索深度可调。\n" +
                 "· 执黑谱：内置执黑策略树（7 手开局谱，1061 条），轮到黑走时先查谱，命中就秒出、不启动引擎。\n" +

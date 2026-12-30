@@ -37,6 +37,11 @@ class Recognizer {
         private const val LINE_DEPTH_MIN = 18f
         private const val LINE_DEPTH_STRONG = 25f
 
+        /**
+         * 兜底格数只用于日志观察，不参与判定。
+         * （1.8.15 曾用它做过「超 60 格就跳过模板兜底」的短路，实测会误判满盘密集棋盘，已撤掉。）
+         */
+
         fun profileFor(spec: String?): Int {
             val s = spec?.lowercase() ?: return PROFILE_DEFAULT
             return if (LINE_OCCLUDED_SPECS.any { s.contains(it) }) PROFILE_LINE_OCCLUDED else PROFILE_DEFAULT
@@ -89,18 +94,37 @@ class Recognizer {
         if (cachedLib !== lib) resetCache()
         cachedLib = lib
 
+        val tColor0 = System.nanoTime()
+        val roiW = roi.cols()
+        val roiH = roi.rows()
         var gray: Mat? = null
         var hsv: Mat? = null
+        // 整块 ROI 一次读进数组：之后 200 多格的判读全在 Kotlin 数组上做，
+        // 不再每格 cropCell(clone) + Mat.get（那是每帧几百次 JNI 拷贝的主要来源）
+        var grayBuf: ByteArray? = null
+        var hsvBuf: ByteArray? = null
         if (useColor) {
             gray = Mat(); Imgproc.cvtColor(roi, gray, Imgproc.COLOR_RGB2GRAY)
             // 遮挡档只用灰度，省掉一次 HSV 转换
             if (profile != PROFILE_LINE_OCCLUDED) {
                 hsv = Mat(); Imgproc.cvtColor(roi, hsv, Imgproc.COLOR_RGB2HSV)
+                val gb = ByteArray(roiW * roiH)
+                gray.get(0, 0, gb)
+                grayBuf = gb
+                val hb = ByteArray(roiW * roiH * 3)
+                hsv.get(0, 0, hb)
+                hsvBuf = hb
             }
         }
 
         val half = max(3f, shifted.spacing * downscale / 2f).roundToInt().coerceAtLeast(3)
         val pad = max(2, (min(half * 2, half * 2) / 8f).roundToInt())
+
+        // 需要模板兜底的格子先只记下标，颜色判读全部跑完再统一处理
+        val needTpl = IntArray(n * n)
+        var needCount = 0
+        var mask: CellMask? = null
+        var scratch: CellScratch? = null
 
         for (r in 0 until n) {
             val cy = shifted.ys[r].roundToInt()
@@ -115,25 +139,55 @@ class Recognizer {
                     continue
                 }
 
-                val colorVerdict = if (profile == PROFILE_LINE_OCCLUDED) {
-                    readCellLineOccluded(gray!!, cx, cy, shifted.spacing)
-                } else {
-                    readCellColor(gray!!, hsv!!, cx, cy, shifted.spacing)
+                if (profile == PROFILE_LINE_OCCLUDED) {
+                    val (label, conf) = readCellLineOccluded(gray!!, cx, cy, shifted.spacing)
+                    result.board[idx] = label
+                    result.conf[idx] = conf
+                    continue
                 }
-                var label = colorVerdict.first
-                var conf = colorVerdict.second
 
-                if (mode == MODE_HYBRID && conf < cascade && lib != null && Cv.ok) {
-                    val (tLabel, tConf) = matchCellTemplate(roi, cx, cy, half, pad, lib)
-                    if (tConf >= threshold) {
-                        label = tLabel
-                        conf = tConf
-                    }
+                // 掩膜只跟 (取样窗尺寸, 半径, ROI 行宽) 有关，整盘共用一份，不再逐个重算
+                val radius = max(3, (shifted.spacing * 0.30f).roundToInt())
+                val outer = max(radius + 2, (shifted.spacing * 0.60f).roundToInt())
+                val size = 2 * outer + 1
+                if (mask == null || mask!!.size != size || mask!!.stride != roiW) {
+                    mask = buildMask(size, radius, roiW)
+                    scratch = CellScratch(mask!!.innerCount)
                 }
+                val (label, conf) = readCellColor(
+                    mask!!, scratch!!, grayBuf!!, hsvBuf!!, roiW, roiH, cx, cy, outer
+                )
                 result.board[idx] = label
                 result.conf[idx] = conf
+                if (mode == MODE_HYBRID && useTemplate && conf < cascade) {
+                    needTpl[needCount++] = idx
+                }
             }
         }
+        result.colorMs = (System.nanoTime() - tColor0) / 1000000L
+        result.fallbackCells = needCount
+
+        // 颜色判不准的格子逐个送模板裁决。这里不能按格数砍掉——
+        // 有些棋盘（jjwzq 那类满盘密集子）正常局面就有上百格需要模板兜底，
+        // 一刀切会直接判废；耗时拆分只在日志里给，不做行为短路
+        var tplMs = 0L
+        if (needCount > 0) {
+            val tTpl0 = System.nanoTime()
+            for (k in 0 until needCount) {
+                val idx = needTpl[k]
+                val rr = idx / n
+                val cc = idx % n
+                val (tLabel, tConf) = matchCellTemplate(
+                    roi, shifted.xs[cc].roundToInt(), shifted.ys[rr].roundToInt(), half, pad, lib!!
+                )
+                if (tConf >= threshold) {
+                    result.board[idx] = tLabel
+                    result.conf[idx] = tConf
+                }
+            }
+            tplMs = (System.nanoTime() - tTpl0) / 1000000L
+        }
+        result.tplMs = tplMs
 
         gray?.release()
         hsv?.release()
@@ -318,65 +372,125 @@ class Recognizer {
         return C.WHITE to 0.86f
     }
 
-    /** 单格判读，返回 (label, confidence)。逐条对应 PC 版 detector.read_stones。 */
-    private fun readCellColor(gray: Mat, hsv: Mat, cx: Int, cy: Int, spacing: Float): Pair<Byte, Float> {
-        val radius = max(3, (spacing * 0.30f).roundToInt())
-        val outer = max(radius + 2, (spacing * 0.60f).roundToInt())
-        val size = 2 * outer + 1
+    /** 单格取样掩膜：内圆/外环的下标（相对格子左上角、按 ROI 行宽展开），整盘共用一份 */
+    private class CellMask(
+        val size: Int,
+        val stride: Int,
+        val innerIdx: IntArray,
+        val innerCount: Int,
+        val ringIdx: IntArray,
+        val ringCount: Int,
+    )
 
-        val pg = ImgUtil.cropCell(gray, cx - outer, cy - outer, cx + outer + 1, cy + outer + 1)
-        val ph = ImgUtil.cropCell(hsv, cx - outer, cy - outer, cx + outer + 1, cy + outer + 1)
-        if (pg.rows() != size || pg.cols() != size) {
-            pg.release(); ph.release()
-            return C.EMPTY to 0f
-        }
+    /** 每帧一份的临时数组：避免每格都新建 256 桶直方图 */
+    private class CellScratch(val innerCount: Int) {
+        val innerRaw = IntArray(innerCount)
+        val innerClean = IntArray(innerCount)
+        val ringHist = IntArray(256)
+        val innerHist = IntArray(256)
+        val satHist = IntArray(256)
+    }
 
-        val g = ByteArray(size * size)
-        pg.get(0, 0, g)
-        val hb = ByteArray(size * size * 3)
-        ph.get(0, 0, hb)
-        pg.release(); ph.release()
+    private var maskCache: CellMask? = null
 
-        val ringPix = IntArray(size * size)
-        var ringCount = 0
-        val innerIdx = IntArray(size * size)
-        var innerCount = 0
-
+    /**
+     * 取样掩膜只跟（窗口尺寸、半径、ROI 行宽）有关。
+     * 原先每个格子每次都要重跑 41×41 的 sqrt 循环并新建两个下标数组，
+     * 一个 15×15 盘就是 225 遍同样的计算；这里算一次缓存起来。
+     */
+    private fun buildMask(size: Int, radius: Int, stride: Int): CellMask {
+        val cached = maskCache
+        if (cached != null && cached.size == size && cached.stride == stride) return cached
+        val outer = (size - 1) / 2
+        val inner = IntArray(size * size)
+        val ring = IntArray(size * size)
+        var ic = 0
+        var rc = 0
         val r2r = radius * 1.16f
         for (dy in -outer..outer) {
             for (dx in -outer..outer) {
                 val d = sqrt((dx * dx + dy * dy).toFloat())
-                val i = (dy + outer) * size + (dx + outer)
+                // 下标按「窗口左上角为原点、按 ROI 行宽展开」：与 cellMatIndex 的 (dy+outer)*size+(dx+outer) 等价
+                val off = (dy + outer) * stride + (dx + outer)
                 if (d <= radius) {
-                    innerIdx[innerCount++] = i
+                    inner[ic++] = off
                 } else if (d >= r2r && d <= outer) {
-                    ringPix[ringCount++] = g[i].toInt() and 0xFF
+                    ring[rc++] = off
                 }
             }
         }
-        if (innerCount == 0 || ringCount == 0) return C.EMPTY to 0f
+        val m = CellMask(size, stride, inner.copyOf(ic), ic, ring.copyOf(rc), rc)
+        maskCache = m
+        return m
+    }
 
-        val ringMedian = ImgUtil.median(ringPix, ringCount)
+    /** 直方图中位数（0~255），与 ImgUtil.median 同一口径 */
+    private fun histMedian(hist: IntArray, count: Int): Float {
+        if (count <= 0) return 0f
+        val half = (count + 1) / 2
+        var acc = 0
+        for (k in 0 until 256) {
+            acc += hist[k]
+            if (acc >= half) return k.toFloat()
+        }
+        return 0f
+    }
+
+    /**
+     * 单格判读，返回 (label, confidence)。逐条对应 PC 版 detector.read_stones。
+     *
+     * 与旧版唯一的差别是数据来源：灰度/HSV 已经从整块 ROI 一次读进 ByteArray，
+     * 这里只在数组上按下标取值，不再每格 cropCell(clone) + Mat.get（JNI 拷贝）。
+     * 取值、统计口径、阈值一字未改，判读结果与旧版逐位一致。
+     */
+    private fun readCellColor(
+        mask: CellMask,
+        sc: CellScratch,
+        grayBuf: ByteArray,
+        hsvBuf: ByteArray,
+        w: Int,
+        h: Int,
+        cx: Int,
+        cy: Int,
+        outer: Int,
+    ): Pair<Byte, Float> {
+        // 取样窗出界：与旧版 cropCell 尺寸对不上时同样判「空」
+        if (cx - outer < 0 || cy - outer < 0 || cx + outer + 1 > w || cy + outer + 1 > h) {
+            return C.EMPTY to 0f
+        }
+        val base = (cy - outer) * w + (cx - outer)
+
+        java.util.Arrays.fill(sc.ringHist, 0)
+        var ringSum = 0f
+        for (i in 0 until mask.ringCount) {
+            val v = grayBuf[base + mask.ringIdx[i]].toInt() and 0xFF
+            sc.ringHist[v]++
+            ringSum += v
+        }
+        if (mask.innerCount == 0 || mask.ringCount == 0) return C.EMPTY to 0f
+
+        val ringMedian = histMedian(sc.ringHist, mask.ringCount)
         val darkThreshold = min(92f, max(ringMedian - 15f, 75f))
 
-        val innerRaw = IntArray(innerCount)
-        val innerClean = IntArray(innerCount)
+        java.util.Arrays.fill(sc.innerHist, 0)
+        java.util.Arrays.fill(sc.satHist, 0)
+        val innerRaw = sc.innerRaw
+        val innerClean = sc.innerClean
         var innerCleanCount = 0
-        val innerSat = IntArray(innerCount)
         var darkCount = 0
         var whiteNeutral = 0
         var markerCount = 0
         var innerSum = 0f
-        var ringSum = 0f
-        for (i in 0 until ringCount) ringSum += ringPix[i]
 
-        for (k in 0 until innerCount) {
-            val i = innerIdx[k]
-            val gv = g[i].toInt() and 0xFF
-            val sat = hb[i * 3 + 1].toInt() and 0xFF
-            val vv = hb[i * 3 + 2].toInt() and 0xFF
+        for (k in 0 until mask.innerCount) {
+            val off = base + mask.innerIdx[k]
+            val gv = grayBuf[off].toInt() and 0xFF
+            val h3 = off * 3
+            val sat = hsvBuf[h3 + 1].toInt() and 0xFF
+            val vv = hsvBuf[h3 + 2].toInt() and 0xFF
             innerRaw[k] = gv
-            innerSat[k] = sat
+            sc.innerHist[gv]++
+            sc.satHist[sat]++
             innerSum += gv
             val marker = sat > 160 && (vv > 160 || vv < 120)
             if (marker) markerCount++ else {
@@ -386,6 +500,7 @@ class Recognizer {
             if (gv > 215 && sat < 45) whiteNeutral++
         }
 
+        val innerCount = mask.innerCount
         val innerMeanRaw = innerSum / innerCount
         val fallbackToRaw = innerCleanCount < max(8, (innerCount * 0.45f).toInt())
         val innerMean = if (fallbackToRaw) innerMeanRaw else run {
@@ -393,13 +508,13 @@ class Recognizer {
             for (i in 0 until innerCleanCount) s += innerClean[i]
             if (innerCleanCount == 0) innerMeanRaw else s / innerCleanCount
         }
-        val ringMean = if (ringCount == 0) ringMedian else ringSum / ringCount
+        val ringMean = ringSum / mask.ringCount
 
         val darkRatio = darkCount.toFloat() / innerCount
         val whiteRatio = whiteNeutral.toFloat() / innerCount
         val markerRatio = markerCount.toFloat() / innerCount
-        val innerMedian = ImgUtil.median(innerRaw, innerCount)
-        val innerSatMedian = ImgUtil.median(innerSat, innerCount)
+        val innerMedian = histMedian(sc.innerHist, innerCount)
+        val innerSatMedian = histMedian(sc.satHist, innerCount)
 
         var blackStrength = max((ringMean - innerMean - 25f) / 75f, (darkRatio - 0.26f) / 0.58f)
         if (innerMedian < 120f && ringMedian > 125f && whiteRatio < 0.26f) {

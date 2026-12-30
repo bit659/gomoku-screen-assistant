@@ -375,6 +375,34 @@ object PopupMatcher {
     /** 多尺度候选倍率：模板跟实际画面差一圈时用 */
     private val LADDER = floatArrayOf(0.94f, 1.0f, 1.06f)
 
+    /** 粗扫只用这一档：粗扫是筛子，不参与换分辨率后的倍率补偿 */
+    private val ONE_SCALE = floatArrayOf(1.0f)
+
+    /**
+     * 粗扫通过线：粗扫只用来「筛掉明显不像的规则」，所以门槛固定、与滑条无关。
+     *
+     * 粗扫故意压得低（40%）：粗扫是在 1/2~1/3 宽度上算的，分数普遍比精扫低 5~15 个点，
+     * 门槛高了会把「真弹窗但粗扫只到 50%」的规则筛掉。
+     */
+    const val COARSE_PASS = 0.40f
+
+    /**
+     * 一次两段式扫描的耗时/中间结果，给日志用。
+     * 只在开了粗扫时填 coarse* 字段；refine* 统计真正跑了几条精扫。
+     */
+    class ScanStats {
+        var coarseW = 0
+        var coarseMs = 0L
+        var coarseCalls = 0
+        var coarseTopName = ""
+        var coarseTopScore = 0f
+        /** 粗扫过了 40% 的规则条数 */
+        var coarsePassed = 0
+        var refineMs = 0L
+        var refineCalls = 0
+        var totalMs = 0L
+    }
+
     data class Hit(
         val score: Float,
         val locX: Int,
@@ -466,18 +494,167 @@ object PopupMatcher {
         scaleHint: Float,
         dimCheck: Boolean,
         dimRatio: Float,
+        /** 粗扫宽度，0 = 不粗扫（老路） */
+        coarseW: Int = 0,
+        stats: ScanStats? = null,
     ): ScanResult {
         val hint = if (scaleHint in 0.90f..1.10f) scaleHint else 1.0f
-        val quick = scanLadder(rules, prep, threshold, floatArrayOf(hint), dimCheck, dimRatio)
+
+        // 粗扫要先缩一张小图再整包过一遍，收益全在「少跑几条 360 宽的精扫」。
+        // 粗扫宽度不小于精扫（比如精扫选了 260 而粗扫 260）就没意义，直接走老路。
+        val cw = if (coarseW > 0) coarseW.coerceIn(64, prep.width) else 0
+        if (cw <= 0 || cw >= prep.width || rules.isEmpty()) {
+            val t0 = System.nanoTime()
+            val res = scanWhole(rules, prep, threshold, multiScale, hint, dimCheck, dimRatio, stats)
+            stats?.totalMs = (System.nanoTime() - t0) / 1000000L
+            return res
+        }
+
+        // ① 粗扫：整包每条一次，单档、不判压暗、不判颜色，只回答「谁值得精扫」
+        val t0 = System.nanoTime()
+        val cands = ArrayList<Pair<PopupRule, Float>>(rules.size)
+        var topName = ""
+        var topScore = 0f
+        var calls = 0
+        val ct0 = System.nanoTime()
+        try {
+            val cg = Mat()
+            try {
+                val ch = Math.max(16, Math.round(prep.height.toFloat() * cw / prep.width).toInt())
+                Imgproc.resize(
+                    prep.gray32, cg, Size(cw.toDouble(), ch.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA
+                )
+                for (r in rules) {
+                    val rb = matchRule(r, cg, cw, ONE_SCALE, false, 1f)
+                    calls++
+                    val s = rb.bestScore
+                    if (s > topScore) {
+                        topScore = s
+                        topName = r.name
+                    }
+                    if (s >= COARSE_PASS) cands.add(r to s)
+                }
+            } finally {
+                cg.release()
+            }
+        } catch (_: Throwable) {
+            // 粗扫这一步出错就当没开粗扫：整包直接精扫，宁可慢也不能漏
+            val res = scanWhole(rules, prep, threshold, multiScale, hint, dimCheck, dimRatio)
+            stats?.apply {
+                this.coarseW = cw
+                coarseCalls = calls
+                totalMs = (System.nanoTime() - t0) / 1000000L
+            }
+            return res
+        }
+        val coarseElapsed = (System.nanoTime() - ct0) / 1000000L
+        stats?.apply {
+            this.coarseW = cw
+            coarseMs = coarseElapsed
+            coarseCalls = calls
+            coarseTopName = topName
+            coarseTopScore = topScore
+            coarsePassed = cands.size
+        }
+
+        // ② 精扫：粗扫得分高的先精扫；这条没过就轮下一条，不回 1 号重扫
+        cands.sortWith(compareByDescending { it.second })
+        var blockedName = ""
+        var blockedScore = 0f
+        var blockedBright = 0f
+        var blockedContrast = 0f
+        var gateName = ""
+        var gateScore = 0f
+        var gateCorr = 0f
+        // 粗扫最高分也算进「整包最高原始相似度」：一条都没过 40% 时，误点返回还得靠它判「完全对不上」
+        var best = topScore
+        for ((r, _) in cands) {
+            val one = refineOne(r, prep, threshold, multiScale, hint, dimCheck, dimRatio, stats)
+            if (one.bestScore > best) best = one.bestScore
+            if (one.blockedScore > blockedScore) {
+                blockedScore = one.blockedScore
+                blockedBright = one.blockedBright
+                blockedContrast = one.blockedContrast
+                blockedName = r.name
+            }
+            if (one.gateScore > gateScore) {
+                gateScore = one.gateScore
+                gateName = one.gateName
+                gateCorr = one.gateCorr
+            }
+            val h = one.hit
+            if (one.rule != null && h != null) {
+                stats?.totalMs = (System.nanoTime() - t0) / 1000000L
+                return ScanResult(one.rule, h, "", 0f, 0f, 0f, best)
+            }
+        }
+        val miss = ScanResult(null, null, blockedName, blockedScore, blockedBright, blockedContrast, best)
+        miss.gateName = gateName
+        miss.gateScore = gateScore
+        miss.gateCorr = gateCorr
+        stats?.totalMs = (System.nanoTime() - t0) / 1000000L
+        return miss
+    }
+
+    /** 整包先按 hint 扫一趟，漏了（且开了多尺度）再整包补其余两档 */
+    private fun scanWhole(
+        rules: List<PopupRule>,
+        prep: Prepared,
+        threshold: Float,
+        multiScale: Boolean,
+        hint: Float,
+        dimCheck: Boolean,
+        dimRatio: Float,
+        stats: ScanStats? = null,
+    ): ScanResult {
+        val quick = scanLadder(rules, prep, threshold, floatArrayOf(hint), dimCheck, dimRatio, stats)
         if (quick.rule != null || !multiScale) return quick
         val rest = LADDER.filter { Math.abs(it - hint) > 0.004f }.toFloatArray()
         if (rest.isEmpty()) return quick
-        val more = scanLadder(rules, prep, threshold, rest, dimCheck, dimRatio)
+        val more = scanLadder(rules, prep, threshold, rest, dimCheck, dimRatio, stats)
         if (more.rule != null) return more
         val pick = if (more.blockedScore >= quick.blockedScore) more else quick
         // 两趟都空手：最高原始相似度取两趟的较大值
         pick.bestScore = Math.max(quick.bestScore, more.bestScore)
+        if (more.gateScore > quick.gateScore) {
+            pick.gateName = more.gateName
+            pick.gateScore = more.gateScore
+            pick.gateCorr = more.gateCorr
+        }
         return pick
+    }
+
+    /** 单条规则的精扫：先按 hint 一档，没命中且开了多尺度才补其余两档 */
+    private fun refineOne(
+        rule: PopupRule,
+        prep: Prepared,
+        threshold: Float,
+        multiScale: Boolean,
+        hint: Float,
+        dimCheck: Boolean,
+        dimRatio: Float,
+        stats: ScanStats?,
+    ): ScanResult {
+        val t0 = System.nanoTime()
+        try {
+            val mine = listOf(rule)
+            val quick = scanLadder(mine, prep, threshold, floatArrayOf(hint), dimCheck, dimRatio, stats)
+            if (quick.rule != null || !multiScale) return quick
+            val rest = LADDER.filter { Math.abs(it - hint) > 0.004f }.toFloatArray()
+            if (rest.isEmpty()) return quick
+            val more = scanLadder(mine, prep, threshold, rest, dimCheck, dimRatio, stats)
+            if (more.rule != null) return more
+            val pick = if (more.blockedScore >= quick.blockedScore) more else quick
+            pick.bestScore = Math.max(quick.bestScore, more.bestScore)
+            if (more.gateScore > quick.gateScore) {
+                pick.gateName = more.gateName
+                pick.gateScore = more.gateScore
+                pick.gateCorr = more.gateCorr
+            }
+            return pick
+        } finally {
+            if (stats != null) stats.refineMs = stats.refineMs + (System.nanoTime() - t0) / 1000000L
+        }
     }
 
     private fun scanLadder(
@@ -487,6 +664,7 @@ object PopupMatcher {
         scales: FloatArray,
         dimCheck: Boolean,
         dimRatio: Float,
+        stats: ScanStats? = null,
     ): ScanResult {
         var blockedName = ""
         var blockedScore = 0f
@@ -497,6 +675,7 @@ object PopupMatcher {
         var gateScore = 0f
         var gateCorr = 0f
         for (r in rules) {
+            if (stats != null) stats.refineCalls = stats.refineCalls + 1
             val best = matchRule(r, prep.gray32, prep.width, scales, dimCheck, dimRatio)
             if (best.bestScore > topScore) topScore = best.bestScore
             if (best.blockedScore > blockedScore) {

@@ -312,10 +312,11 @@ class AppPrefs(ctx: Context) {
 
     /**
      * 对比分辨率挡位：截屏和模板都缩到这个宽度再比。
-     * 360 = 最省、480 = 推荐、540、720、0 = 屏幕原宽（最费）。
+     * 180 / 240 / 360 = 省算力档（实测 180 与 360 的分数只差 0~3 个点），480 = 默认、540、720、
+     * 0 = 屏幕原宽（最费）。
      */
     var popupCompareWidth: Int
-        get() = sp.getInt("popupCompareW", 480)
+        get() = sp.getInt("popupCompareW", 360)
         set(v) = sp.edit().putInt("popupCompareW", v).apply()
 
     /** 命中阈值（0.20~0.95），默认 0.67 */

@@ -178,6 +178,7 @@ class AssistService : Service() {
 
         fun setPopupNote(text: String) {
             popupNote = text
+            AssistLog.state("弹窗", text)
         }
     }
 
@@ -377,6 +378,8 @@ class AssistService : Service() {
         }
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         Cv.init()
+        AssistLog.init(this)
+        AssistLog.line("服务启动 · 日志目录 " + AssistLog.dirPath())
         loadTemplatesAsync()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, handler)
     }
@@ -928,6 +931,12 @@ class AssistService : Service() {
         }
         if (running) return
         running = true
+        AssistLog.line(
+            "开始采样 · 弹窗=" + prefs.popupEnabled + " 规则包=" + (popupPack?.rules?.size ?: 0) + "条" +
+                " 对比宽=" + prefs.popupCompareWidth +
+                " 阈值=" + (prefs.popupThreshold * 100).toInt() + "% 多尺度=" + prefs.popupMultiScale +
+                " 帧跳过=" + prefs.frameSkip
+        )
         // 自动模式一开始跑就把上一次计算的标注清掉：它会挡棋盘，也会被截进下一帧
         clearMarks()
         // 每次开自动都当成新的一局：手动关 turbo 的抑制、自动开过的记录都清零
@@ -938,6 +947,7 @@ class AssistService : Service() {
 
     private fun stopLoop() {
         running = false
+        AssistLog.line("停止采样")
         // 自动停了 turbo 也就没意义了，顺手关掉（下次开自动是 turbo·关）
         prefs.turboOn = false
         newGame()
@@ -1175,8 +1185,17 @@ class AssistService : Service() {
             if (prevRes != null && !res.sameAs(prevRes)) {
                 lastClick = null
             }
+            // 兜底格数 / 颜色耗时 / 模板耗时只进日志，不参与判定：
+            // 满盘密集的棋盘（jjwzq 那类）正常局面就有一两百格要模板兜底，按格数短路会直接判废
             lastResult = res
             val low = res.conf.count { it < th }
+            AssistLog.frame(
+                cost,
+                " 模式=" + mode + " 降采样=" + prefs.downscale + " 低分格=" + low +
+                    " 兜底=" + res.fallbackCells + "格" +
+                    " 颜色=" + res.colorMs + "ms 模板=" + res.tplMs + "ms" +
+                    " 黑" + res.blackCount() + "白" + res.whiteCount()
+            )
             // 盘面和上一轮逐格一致 = 画面已经稳了（自动开 turbo 也用它挡动画）
             val stableNow = prevRes != null && res.sameAs(prevRes)
             if (prevRes == null || !res.sameAs(prevRes)) {
@@ -1339,21 +1358,37 @@ class AssistService : Service() {
         }
 
         val compareW = popupCompareWidthFor(frame.cols())
+        val tPrep = System.nanoTime()
         val prep = try {
             PopupMatcher.prepare(frame, compareW)
         } catch (t: Throwable) {
             return false
         }
+        val prepMs = (System.nanoTime() - tPrep) / 1000000L
         popupLastScanAt = now
         try {
-            // 每一遍都是「按 order 升序整包扫一遍，命中即停」，不是只复核上一遍那条
+            // 一次扫描：整包按 order 升序逐条比，命中即停（1.8.14 起取消了粗扫两段式）
+            val st = PopupMatcher.ScanStats()
+            val tScan = System.nanoTime()
             val res = PopupMatcher.scan(
                 rules, prep,
                 prefs.popupThreshold, prefs.popupMultiScale, prefs.popupScaleHint,
-                prefs.popupDimCheck, prefs.popupDimRatio
+                prefs.popupDimCheck, prefs.popupDimRatio,
+                0, st
+            )
+            val scanMs = (System.nanoTime() - tScan) / 1000000L
+            val hit = res.hit
+            AssistLog.line(
+                "弹窗 #" + AssistLog.nextTick() +
+                    " 帧 " + frame.cols() + "x" + frame.rows() +
+                    " 对比宽 " + compareW +
+                    " 预处理 " + prepMs + "ms" +
+                    " 比对 " + scanMs + "ms·" + st.refineCalls + "条" +
+                    " 合计 " + (prepMs + scanMs) + "ms" +
+                    " 结果 " + (res.rule?.name ?: "无") +
+                    " " + (if (hit != null) (hit.score * 100).toInt().toString() + "%" else "最高 " + (res.bestScore * 100).toInt() + "%")
             )
             val rule = res.rule
-            val hit = res.hit
             if (rule == null || hit == null) {
                 popupPendingId = null
                 popupPendingAt = 0L
