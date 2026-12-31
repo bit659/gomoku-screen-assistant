@@ -34,8 +34,8 @@ android {
         applicationId = "com.gomoku.assist"
         minSdk = 24
         targetSdk = 33
-        versionCode = 87
-        versionName = "1.8.17"
+        versionCode = 93
+        versionName = "1.8.23"
         // Rapfi 只有 arm64-v8a 一份 librapfi.so；32 位机器能装、能用识别，
         // 但引擎会报「APK 内没有 librapfi.so」。
         ndk {

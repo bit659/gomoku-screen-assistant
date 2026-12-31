@@ -572,7 +572,7 @@ class AssistService : Service() {
             toast("录屏启动失败，请回主页重新点「启动」")
             return false
         }
-        setStatus("录屏已启动，请框选棋盘")
+        setStatus("录屏就绪·请框选")
         return true
     }
 
@@ -596,7 +596,7 @@ class AssistService : Service() {
         }
         val p = projection
         if (p == null) {
-            setStatus("录屏未授权，先在主页点「启动」")
+            setStatus("未授权·先点启动")
             return
         }
         val m = realMetrics()
@@ -630,7 +630,7 @@ class AssistService : Service() {
         }
         if (!prepared) {
             try { r.release() } catch (_: Throwable) {}
-            setStatus("录制启动失败：编码器不接受 ${vw}×${vh}")
+            setStatus("录制失败 ${vw}×${vh}")
             return
         }
         val vd = try {
@@ -666,7 +666,7 @@ class AssistService : Service() {
         recording = true
         recStartedAt = System.currentTimeMillis()
         refreshRecChip()
-        setStatus("录制中 ${vw}×${vh} ${if (usedHevc) "HEVC" else "H.264"} · 再点一次保存")
+        setStatus("录制中 ${vw}×${vh} ${if (usedHevc) "HEVC" else "H.264"}·再点存")
     }
 
     /** 停录并落盘。quiet=true 用于服务销毁/转屏这种顺手收尾：照样保存，但不弹提示 */
@@ -692,23 +692,23 @@ class AssistService : Service() {
         val secs = ((System.currentTimeMillis() - recStartedAt) / 1000).coerceAtLeast(0)
         if (!ok || f == null || !f.exists() || f.length() < 4096) {
             try { f?.delete() } catch (_: Throwable) {}
-            if (!quiet) setStatus("录制时间太短，没有保存")
+            if (!quiet) setStatus("太短·未存")
             return
         }
         if (quiet) {
             Thread { saveToGallery(f) }.start()
             return
         }
-        setStatus("正在保存 ${secs}s 录像…")
+        setStatus("保存 ${secs}s…")
         // 拷贝放后台：几十上百 MB 走主线程会把悬浮窗卡住
         Thread {
             val saved = saveToGallery(f)
             handler.post {
                 if (saved != null) {
                     toast("录像已保存到相册 Movies/GomokuAssist")
-                    setStatus("已保存 ${secs}s → 相册 Movies/GomokuAssist")
+                    setStatus("已存 ${secs}s → 相册")
                 } else {
-                    setStatus("已保存到 ${f.absolutePath}")
+                    setStatus("已存→相册")
                 }
             }
         }.start()
@@ -754,6 +754,8 @@ class AssistService : Service() {
 
     private fun refreshRecChipVisibility() {
         recChip?.visibility = if (prefs.builtinRecArmed) View.VISIBLE else View.GONE
+        // 窗口高度是显式算的，第三行按钮显隐也要跟着重量一次
+        panelView?.post { syncOverlayHeight() }
         // 开关刚被关掉时，正在录的这段照常收下来，不丢用户已经录好的画面
         if (!prefs.builtinRecArmed && recording) stopRecording()
     }
@@ -857,7 +859,7 @@ class AssistService : Service() {
         captureThread = null
         prevThumb?.release()
         prevThumb = null
-        setStatus("录屏已停止")
+        setStatus("录屏已停")
     }
 
     private fun onScreenChanged() {
@@ -885,8 +887,8 @@ class AssistService : Service() {
             stopSelf()
             return
         }
-        toast("屏幕方向变化，请重新框选棋盘")
-        setStatus("请重新框选棋盘")
+        toast("屏幕方向变化，请重新框选")
+        setStatus("请重新框选")
     }
 
     private fun onFrame(reader: ImageReader) {
@@ -931,11 +933,17 @@ class AssistService : Service() {
         }
         if (running) return
         running = true
-        AssistLog.line(
-            "开始采样 · 弹窗=" + prefs.popupEnabled + " 规则包=" + (popupPack?.rules?.size ?: 0) + "条" +
-                " 对比宽=" + prefs.popupCompareWidth +
-                " 阈值=" + (prefs.popupThreshold * 100).toInt() + "% 多尺度=" + prefs.popupMultiScale +
-                " 帧跳过=" + prefs.frameSkip
+        AssistLog.event(
+            "会话", "开始采样 | 弹窗" + (if (prefs.popupEnabled) 1 else 0) +
+                " 广告" + (if (prefs.adAutoClose) 1 else 0) +
+                " 误返" + (if (prefs.adBackOn) 1 else 0) +
+                " 规则" + (popupPack?.rules?.size ?: 0) + "条" +
+                " 对比宽" + prefs.popupCompareWidth +
+                " 阈" + (prefs.popupThreshold * 100).toInt() + "%" +
+                " 多尺度" + (if (prefs.popupMultiScale) 1 else 0) +
+                " 帧跳过" + prefs.frameSkip +
+                " 降" + prefs.downscale +
+                " 模式" + (if (prefs.mode == Recognizer.MODE_COLOR) "色阈" else if (prefs.mode == Recognizer.MODE_TEMPLATE) "模板" else "混合")
         )
         // 自动模式一开始跑就把上一次计算的标注清掉：它会挡棋盘，也会被截进下一帧
         clearMarks()
@@ -947,7 +955,7 @@ class AssistService : Service() {
 
     private fun stopLoop() {
         running = false
-        AssistLog.line("停止采样")
+        AssistLog.event("会话", "停止采样 | 已跑" + AssistLog.peekFrames() + "帧")
         // 自动停了 turbo 也就没意义了，顺手关掉（下次开自动是 turbo·关）
         prefs.turboOn = false
         newGame()
@@ -1072,24 +1080,21 @@ class AssistService : Service() {
         if (statusBase.isEmpty()) return lastStatus
         val tail = when {
             countAnomaly -> if (prefs.popupEnabled) {
-                if (popupHitText.isEmpty()) "计数异常·查弹窗" else "计数异常·$popupHitText"
+                if (popupHitText.isEmpty()) "查弹窗" else popupHitText
             } else "计数异常"
             thinkStartAt > 0L -> {
                 val left = (thinkTotalMs - (SystemClock.uptimeMillis() - thinkStartAt)).coerceAtLeast(0L)
                 "引擎思考" + String.format(java.util.Locale.US, "%.1fs", left / 1000.0)
             }
             statusTailOverride.isNotEmpty() -> statusTailOverride
-            myTurnNow -> when {
-                turboActive() -> "turbo思考" + String.format(
-                    java.util.Locale.US, "%.1fs", thinkNowMs() / 1000.0
-                )
-                else -> "引擎思考" + String.format(
-                    java.util.Locale.US, "%.1fs", thinkNowMs() / 1000.0
-                )
-            }
+            // turbo 也只是引擎思考，不在文案上区分
+            myTurnNow -> "引擎思考" + String.format(
+                java.util.Locale.US, "%.1fs", thinkNowMs() / 1000.0
+            )
             else -> "等待对方落子"
         }
-        return "$statusBase · $tail"
+        // 固定格式：`黑:白·耗时·尾巴`，一行放得下才不会被截断
+        return "$statusBase·$tail"
     }
 
     private fun isMyTurn(res: BoardResult, me: Byte): Boolean {
@@ -1145,7 +1150,7 @@ class AssistService : Service() {
     private fun processFrame(frame: Mat, geo: Geometry) {
         try {
             if (!Cv.ok) {
-                postStatus("OpenCV 未就绪：${Cv.message}")
+                postStatus("OpenCV 未就绪")
                 return
             }
             val mode = prefs.mode
@@ -1189,15 +1194,25 @@ class AssistService : Service() {
             // 满盘密集的棋盘（jjwzq 那类）正常局面就有一两百格要模板兜底，按格数短路会直接判废
             lastResult = res
             val low = res.conf.count { it < th }
-            AssistLog.frame(
-                cost,
-                " 模式=" + mode + " 降采样=" + prefs.downscale + " 低分格=" + low +
-                    " 兜底=" + res.fallbackCells + "格" +
-                    " 颜色=" + res.colorMs + "ms 模板=" + res.tplMs + "ms" +
-                    " 黑" + res.blackCount() + "白" + res.whiteCount()
-            )
             // 盘面和上一轮逐格一致 = 画面已经稳了（自动开 turbo 也用它挡动画）
             val stableNow = prevRes != null && res.sameAs(prevRes)
+            // 逐帧一行：黑白子数 / 整帧耗时 / 颜色·模板分段 / 送模板复核的格数 / 低分格 /
+            // 降采样挡位 / 识别模式 / 图包条数 / 稳定帧 / 计数是否正常
+            val bcLog = res.blackCount()
+            val wcLog = res.whiteCount()
+            val badLog = bcLog < wcLog || bcLog - wcLog > 1 || bcLog + wcLog > res.n * res.n
+            AssistLog.frame(
+                cost,
+                "$bcLog:$wcLog " +
+                    "色" + res.colorMs + " 模" + res.tplMs +
+                    " 送检" + res.fallbackCells + " 低" + low +
+                    " 降" + prefs.downscale +
+                    (if (mode == Recognizer.MODE_COLOR) " 色阈" else if (mode == Recognizer.MODE_TEMPLATE) " 模板" else " 混合") +
+                    " 图" + (lib?.total ?: 0) +
+                    " 稳" + (if (stableNow) 1 else 0) +
+                    " 计" + (if (badLog) "异" else "正") +
+                    " 盘" + res.n + "x" + res.n
+            )
             if (prevRes == null || !res.sameAs(prevRes)) {
                 popupLastBoardChangeAt = SystemClock.uptimeMillis()
             }
@@ -1208,8 +1223,8 @@ class AssistService : Service() {
             val popupHandled = popupTick(frame, anomalyNow)
             handler.post {
                 // 标注只在手动看结果时保留，自动跑的时候由 startLoop 统一清掉
-                statusBase = "${res.blackCount()}:${res.whiteCount()} · ${cost}ms" +
-                    if (low > 0) " ·?$low" else ""
+                // 单行版：黑:白·耗时。低分格数不再进状态行（叠加尾巴会超长），只留在日志里
+                statusBase = "${res.blackCount()}:${res.whiteCount()}·${cost}ms"
                 myTurnNow = isMyTurn(res, prefs.myColor.toByte())
                 val bc = res.blackCount()
                 val wc = res.whiteCount()
@@ -1342,6 +1357,7 @@ class AssistService : Service() {
         if (!anomaly && adBackArmed) {
             adBackArmed = false
             adBackMissStreak = 0
+            AssistLog.event("误点", "点后计数恢复 解除误点检测")
         }
         // 计数异常 / 有规则在等复核 / 序列没走完 / 兜底超时 / 广告在等第二帧：这几种都要继续要帧
         if (!anomaly && popupActiveRule == null && popupPendingId == null && !idleForce && adPending == null) {
@@ -1378,15 +1394,24 @@ class AssistService : Service() {
             )
             val scanMs = (System.nanoTime() - tScan) / 1000000L
             val hit = res.hit
-            AssistLog.line(
-                "弹窗 #" + AssistLog.nextTick() +
-                    " 帧 " + frame.cols() + "x" + frame.rows() +
-                    " 对比宽 " + compareW +
-                    " 预处理 " + prepMs + "ms" +
-                    " 比对 " + scanMs + "ms·" + st.refineCalls + "条" +
-                    " 合计 " + (prepMs + scanMs) + "ms" +
-                    " 结果 " + (res.rule?.name ?: "无") +
-                    " " + (if (hit != null) (hit.score * 100).toInt().toString() + "%" else "最高 " + (res.bestScore * 100).toInt() + "%")
+            // 每次扫描一行：帧尺寸·对比宽 | 预处理·比对（比对了几条规则）·合计 | 结果
+            val scaleText = if (hit != null) " 缩放" + String.format(java.util.Locale.US, "%.2f", hit.multi) else ""
+            AssistLog.event(
+                "弹窗",
+                "#" + AssistLog.nextTick() +
+                    " " + frame.cols() + "x" + frame.rows() + " 宽" + compareW +
+                    " | 预处理" + prepMs + " 比对" + scanMs + "(" + st.refineCalls + "条) 合" + (prepMs + scanMs) + "ms" +
+                    " | " + (
+                    if (res.rule != null && hit != null) {
+                        "命中#" + res.rule.order + " " + (hit.score * 100).toInt() + "%" +
+                            scaleText + " 阈" + (prefs.popupThreshold * 100).toInt() +
+                            " 失配" + popupMissStreak + "/" + AD_TRIGGER_MISS
+                    } else {
+                        "未命中 最高" + (res.bestScore * 100).toInt() + "%" +
+                            (if (res.blocked) " 压暗判${(res.blockedScore * 100).toInt()}%" else "") +
+                            " 失配" + (popupMissStreak + 1) + "/" + AD_TRIGGER_MISS
+                    }
+                    )
             )
             val rule = res.rule
             if (rule == null || hit == null) {
@@ -1425,6 +1450,7 @@ class AssistService : Service() {
                         // 窗口过了还没恢复正常：放弃，不再随意按返回
                         adBackArmed = false
                         adBackMissStreak = 0
+                        AssistLog.event("误点", "超过${AD_BACK_WINDOW_MS / 1000}s未见恢复 放弃（不按返回）")
                     } else {
                         val top = Math.max(res.bestScore, res.blockedScore)
                         if (top <= AD_BACK_MISS_MAX) adBackMissStreak++ else adBackMissStreak = 0
@@ -1436,6 +1462,11 @@ class AssistService : Service() {
                             adCooldownUntil = now + AD_CLICK_COOLDOWN_MS
                             clickNotBefore = now + 800L
                             lastResult = null
+                            AssistLog.event(
+                                "误点", "判误（连续${AD_BACK_MISS_COUNT}次相似≤" +
+                                    (AD_BACK_MISS_MAX * 100).toInt() + "% 最高${(top * 100).toInt()}%）→ 返回 " +
+                                    (if (okBack) "成功" else "失败")
+                            )
                             setPopupNote(
                                 if (okBack) "整包模板连续 $AD_BACK_MISS_COUNT 次全没对上，判误点（点到别的页面了），已返回"
                                 else "误点返回失败（无障碍断了）"
@@ -1444,6 +1475,10 @@ class AssistService : Service() {
                             return true
                         }
                         if (adBackMissStreak > 0) {
+                            AssistLog.event(
+                                "误点", "模板全没对上 $adBackMissStreak/$AD_BACK_MISS_COUNT" +
+                                    "（最高${(top * 100).toInt()}% 计数异常）"
+                            )
                             setPopupNote("点完还没回到正常：模板全没对上 $adBackMissStreak/$AD_BACK_MISS_COUNT（最高 ${(top * 100).toInt()}%）")
                         }
                     }
@@ -1460,7 +1495,8 @@ class AssistService : Service() {
             }
 
             val pct = (hit.score * 100).toInt()
-            popupHitText = "${rule.name} $pct%"
+            // 悬浮窗只放得下一行：规则名太长，只留序号 + 相似度（rule_04_xxx → 弹窗#4 95%）
+            popupHitText = "弹窗#${rule.order} ${pct}%"
 
             // 第一遍：只记下命中了谁，不点。中间要是跳出优先级更高的弹窗（比如 2 盖在 6 上），
             // 复核那遍扫到的就是 2，pending 直接改成 2，等 2 稳了先点 2。
@@ -1493,7 +1529,7 @@ class AssistService : Service() {
                 return false
             }
             val pt = PopupMatcher.screenPoint(rule, rule.clicks[idx], hit, prep.width, frame.cols())
-            val ok = tapGame(pt.first, pt.second)
+            val ok = tapGame(pt.first, pt.second, "弹窗#${rule.order} 第${idx + 1}/${rule.steps}步")
             popupClickIndex = idx + 1
             // 下一步要在 500ms 后重新走「两遍确认」，不能拿着上一遍的结论直接点
             popupPendingId = null
@@ -1570,8 +1606,12 @@ class AssistService : Service() {
                 setPopupNote("广告画面还在变，再看一帧")
                 return false
             }
-            val ok = tapGame(again.clickX.toFloat(), again.clickY.toFloat())
             val kindText = if (again.kind == "green") "绿" else "红"
+            AssistLog.event(
+                "广告", "复核通过（按钮未明显变化）→ 点空白 按钮$kindText " +
+                    "宽${(again.widthRatio * 100).toInt()}% 高${(again.buttonH * 100 / Math.max(again.frameH, 1))}%"
+            )
+            val ok = tapGame(again.clickX.toFloat(), again.clickY.toFloat(), "广告空白 按钮$kindText")
             adPending = null
             adRecheckFails = 0
             popupMissStreak = 0
@@ -1605,6 +1645,9 @@ class AssistService : Service() {
         if (hit == null) {
             adCooldownUntil = now + AD_MISS_COOLDOWN_MS
             popupSkipUntil = now + POPUP_RESCAN_GAP_MS
+            AssistLog.event(
+                "广告", "触发（模板连续${AD_TRIGGER_MISS}失配）→ 未命中 无大按钮 冷却${AD_MISS_COOLDOWN_MS / 1000}s"
+            )
             setPopupNote("模板 $AD_TRIGGER_MISS 遍没命中，画面也不是「压暗+亮卡片+绿/红按钮」的广告")
             return false
         }
@@ -1613,6 +1656,11 @@ class AssistService : Service() {
         adRecheckFails = 0
         popupSkipUntil = now + AD_RECHECK_MS + 20L
         val kindText = if (hit.kind == "green") "绿" else "红"
+        AssistLog.event(
+            "广告", "触发（模板连续${AD_TRIGGER_MISS}失配）→ 疑似 按钮$kindText " +
+                "宽${(hit.widthRatio * 100).toInt()}% 高${(hit.buttonH * 100 / Math.max(hit.frameH, 1))}%" +
+                " 下沿${(hit.buttonBottom * 100).toInt()}% ${AD_RECHECK_MS}ms后复核"
+        )
         setPopupNote("疑似插屏广告（${kindText}按钮 ${(hit.widthRatio * 100).toInt()}% 屏宽），${AD_RECHECK_MS}ms 后复核")
         return false
     }
@@ -1666,8 +1714,9 @@ class AssistService : Service() {
         return mean > tol || hot >= prefs.hotPixelCount
     }
 
-    /** 注入点击 */
-    private fun tapGame(x: Float, y: Float): Boolean = CapService.tapAt(x, y)
+    /** 注入点击：所有点击都从这里走，坐标和目的统一进日志 */
+    private fun tapGame(x: Float, y: Float, why: String = ""): Boolean =
+        AssistLog.click(if (why.isEmpty()) "游戏" else why, x, y, CapService.tapAt(x, y))
 
     private fun maybeClick(res: BoardResult, geo: Geometry, stable: Boolean = false, allow: Boolean = true) {
         // 这一帧刚处理过弹窗：盘面还是弹窗背后的样子，不能照着它落子
@@ -1684,7 +1733,7 @@ class AssistService : Service() {
         }
 
         if (!CapService.isReady()) {
-            postStatus("无障碍未连接，无法落子")
+            postStatus("无障碍未连·不落子")
             return
         }
         val me = prefs.myColor.toByte()
@@ -1716,11 +1765,17 @@ class AssistService : Service() {
         // 盘面计数本身就不合规（黑 < 白、黑 > 白+1、总子数超盘）说明画面被挡着，
         // 这种局面开引擎只会白烧一个思考周期，等画面恢复再算
         if (b < w || b - w > 1 || b + w > res.n * res.n) {
-            statusTailOverride = "计数异常，等画面恢复再算"
+            statusTailOverride = "计数异常·等画面"
             return
         }
 
+        val tEngine = SystemClock.uptimeMillis()
         val mv = engineMove(res, me) ?: return
+        AssistLog.event(
+            "引擎", "落点${mv.first + 1},${mv.second + 1} 实际" + (SystemClock.uptimeMillis() - tEngine) +
+                "ms 预算" + thinkNowMs() + "ms 谱=" + (if (moveFromBook) "是" else "否") +
+                " turbo=" + (if (turboActive()) 1 else 0) + " 线程" + prefs.calcThreads
+        )
         if (!prefs.autoClick) return
         if (mv == lastClick && now - lastClickAt < 5000) return
         // 同一个点隔了 5 秒还想下，说明上一次点击没生效，允许重试
@@ -1738,7 +1793,10 @@ class AssistService : Service() {
 
         val cx = geo.xs[c]
         val cy = geo.ys[r]
-        val ok = tapGame(cx, cy)
+        val ok = tapGame(
+            cx, cy,
+            (if (moveFromBook) "落子·谱 " else "落子 ") + "${r + 1},${c + 1} 复核通过"
+        )
         lastClick = mv
         // 记下这次点击时的盘面：棋子还没画出来之前不要重复开引擎
         lastClickBoard = res
@@ -1905,7 +1963,7 @@ class AssistService : Service() {
                 val r = Runnable {
                     pendingClick = null
                     if (!CapService.isReady()) return@Runnable
-                    tapGame(x, y)
+                    tapGame(x, y, "落子二次·双击补一下")
                 }
                 pendingClick = r
                 handler.postDelayed(r, prefs.doubleTapGapMs.toLong().coerceIn(60L, 400L))
@@ -1923,7 +1981,7 @@ class AssistService : Service() {
         val r = Runnable {
             pendingClick = null
             if (!CapService.isReady()) return@Runnable
-            val ok = tapGame(cx, cy)
+            val ok = tapGame(cx, cy, "确认按钮（延时${prefs.confirmDelayMs}ms）")
             postStatus(if (ok) "已点确认" else "确认失败")
         }
         pendingClick = r
@@ -1943,9 +2001,9 @@ class AssistService : Service() {
                 val summary = lib.summary()
                 prefs.templateSummary = summary
                 val name = prefs.tplDisplayName(spec)
-                postStatus("图包就绪（$name）：$summary")
+                postStatus("图包就绪 $summary")
             } catch (t: Throwable) {
-                postStatus("图包加载失败：${t.message}")
+                postStatus("图包加载失败")
             }
         }
     }
@@ -2050,7 +2108,9 @@ class AssistService : Service() {
             text = lastStatus
             setTextColor(Color.WHITE)
             textSize = 11f
-            maxLines = 2
+            // 只留一行：状态提示全部压缩过，实在还长就用省略号截断，
+            // 绝不会再把悬浮窗撑成两行高（也就不会再出现「缩不回去」的高度问题）
+            maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(0, 0, 0, dp(2))
         }
@@ -2148,6 +2208,8 @@ class AssistService : Service() {
         try {
             wm.addView(panel, params)
             panelView = panel
+            // 首次挂上去也量一次：窗口高度从此由自己算，不再交给 WRAP_CONTENT
+            panel.post { syncOverlayHeight() }
             refreshMarkers()
             // 电量：ACTION_BATTERY_CHANGED 是 sticky 广播，注册即收到当前值
             try {
@@ -2304,13 +2366,13 @@ class AssistService : Service() {
         }
         thinkManualThisTurn = true
         thinkChip?.text = thinkLabel()
-        setStatus("思考时间 ${thinkLabel().removePrefix("思考").removePrefix("T思考")}")
+        setStatus("思考 ${thinkLabel().removePrefix("思考").removePrefix("T思考")}")
     }
 
     /** turbo 开关：只在自动模式跑着的时候可用 */
     private fun toggleTurbo() {
         if (!running) {
-            setStatus("turbo 只在自动模式开着时可用")
+            setStatus("turbo 只在自动时可用")
             return
         }
         prefs.turboOn = !prefs.turboOn
@@ -2318,6 +2380,7 @@ class AssistService : Service() {
         turboAutoByCount = false
         // 手动关 turbo：本局内不再自动开（换局或重新开自动才解除）
         if (!prefs.turboOn) turboManualOff = true
+        AssistLog.event("turbo", "手动 " + (if (prefs.turboOn) "开" else "关") + "（本局不再自动开）")
         refreshChips()
         setStatus(
             if (prefs.turboOn) {
@@ -2438,6 +2501,8 @@ class AssistService : Service() {
         row3View?.visibility = if (collapsed) View.GONE else View.VISIBLE
         titleView?.text = if (collapsed) "⋮⋮ 五子棋 ▸" else "⋮⋮ 五子棋"
         collapseHint?.text = if (collapsed) "展开" else "收起"
+        // 窗口高度现在是显式像素值，行数一变必须重算，否则折叠后下面会留一段空白
+        panelView?.post { syncOverlayHeight() }
     }
 
     /** 我方执黑/执白：影响自动落子的轮次判断 */
@@ -2501,7 +2566,7 @@ class AssistService : Service() {
                 if (mv != null) {
                     return mv
                 }
-                postStatus("Rapfi 失败回退内置：${e.lastError() ?: "未知"}")
+                postStatus("Rapfi 失败·用内置")
             }
         }
         return SimpleAi.bestMove(res.board, res.n, me)
@@ -2517,7 +2582,7 @@ class AssistService : Service() {
             bookLoaded = true
             book = Book.load(this)
             val err = Book.lastError
-            if (book == null) postStatus("执黑谱不可用：" + (err ?: "未知"))
+            if (book == null) postStatus("执黑谱不可用")
         }
         val b = book ?: return null
         for (v in res.board) if (v == C.UNKNOWN) return null
@@ -2531,11 +2596,11 @@ class AssistService : Service() {
     /** 点「计算一次」：600ms 保护窗口只在这里设一次，computeOnce 自己绝不再往后排，避免无限延后 */
     private fun requestComputeOnce() {
         if (running) {
-            setStatus("自动模式开着，先关掉再计算")
+            setStatus("先关自动再算")
             return
         }
         if (computing) {
-            setStatus("上一次计算还没结束")
+            setStatus("上次还没算完")
             return
         }
         onceSeq++                       // 作废上一条还没跑完的计算
@@ -2579,7 +2644,7 @@ class AssistService : Service() {
             return
         }
         if (probing) {
-            setStatus("上一次还没结束，稍后再试")
+            setStatus("上次还没算完")
             return
         }
         probing = true
@@ -2658,17 +2723,17 @@ class AssistService : Service() {
 
                     // 引擎要求盘面严格合规：计数不对或有没认出的格子，一律不算
                     if (countAnomaly) {
-                        statusTailOverride = "计数异常，等画面稳定再算"
+                        statusTailOverride = "计数异常·等稳定"
                         postStatusLine()
                         return@execute
                     }
                     if (res.board.any { it == C.UNKNOWN }) {
-                        statusTailOverride = "有格子没认出，先不算"
+                        statusTailOverride = "有空格·先不算"
                         postStatusLine()
                         return@execute
                     }
                     if (prefs.engineKind != 1) {
-                        statusTailOverride = "内置快棋不给打分，引擎页切到 Rapfi"
+                        statusTailOverride = "快棋不打分·切 Rapfi"
                         postStatusLine()
                         return@execute
                     }
@@ -2692,13 +2757,13 @@ class AssistService : Service() {
                     if (seq != onceSeq) return@execute
                     if (ar == null) {
                         statusTailOverride =
-                            if (e.wasCancelled()) "已停止计算" else "计算失败：${e.lastError() ?: "未知"}"
+                            if (e.wasCancelled()) "已停止" else "计算失败"
                         postStatusLine()
                         return@execute
                     }
                     applyCalcResult(geo, res, ar)
                 } catch (t: Throwable) {
-                    statusTailOverride = "计算异常：${t.message}"
+                    statusTailOverride = "计算异常"
                     postStatusLine()
                 } finally {
                     frame.release()
@@ -2712,10 +2777,15 @@ class AssistService : Service() {
     }
 
     /**
-     * 计算结果落地：棋盘叠加层上画每个候选点的分数，状态行给推荐点和前几名的分。
+     * 计算结果落地：棋盘叠加层上画每个候选点的分数，状态行只给推荐点。
      * 推荐点取精搜分最高的那个（多点搜索自己的第一名不可信），其余按精搜分排序。
      */
     private fun applyCalcResult(geo: Geometry, res: BoardResult, ar: AnalyzeResult) {
+        AssistLog.event(
+            "引擎", "单次计算 推荐${ar.bestR + 1},${ar.bestC + 1} 分" + scoreLabel(ar.bestScore) +
+                " 候选" + ar.points.size + " 线程" + prefs.calcThreads +
+                " 主搜" + prefs.calcMainMs + "ms 逐点" + prefs.calcPointMs + "ms×" + prefs.calcPoints
+        )
         // 排名：推荐点固定第 1，其余按逐点分从高到低（没算出分的排最后）
         val rest = ar.points.drop(1).sortedByDescending { it.score ?: Int.MIN_VALUE }
         val marks = ArrayList<ScoreMark>(ar.points.size)
@@ -2723,18 +2793,11 @@ class AssistService : Service() {
         rest.forEachIndexed { i, p -> marks.add(ScoreMark(p.r, p.c, i + 2, p.score)) }
 
         val sb = StringBuilder()
-        // 第 1 行：推荐点 + 分数；第 2 行：其余收录点的分数。最多两行，不再堆别的说明
+        // 状态行只有一行：这里只放推荐点 + 它的分数。
+        // 其余候选点的分数已经画在棋盘叠加层上了（带序号），不再往状态行里堆第二行
         sb.append("推荐 ").append(ar.bestR + 1).append(',').append(ar.bestC + 1)
         sb.append(' ').append(scoreLabel(ar.bestScore))
-        if (rest.isNotEmpty()) {
-            sb.append('\n')
-            for ((i, p) in rest.withIndex()) {
-                if (i >= 4) break
-                if (i > 0) sb.append("  ")
-                sb.append(scoreLabel(p.score))
-            }
-        }
-        if (!ar.detailOk) sb.append(" · 无候选")
+        if (!ar.detailOk) sb.append(" 无候选")
         val tail = sb.toString()
 
         handler.post {
@@ -2891,7 +2954,7 @@ class AssistService : Service() {
     private fun applySlotToScreen(s: GeoSlot, index: Int) {
         applySavedSlot(s, index)
         syncMarkerFlags(force = true)
-        setStatus("已导入 #${index + 1} ${s.name}（${(s.x1 - s.x0).toInt()}×${(s.y1 - s.y0).toInt()}）")
+        setStatus("已导入 #${index + 1} ${(s.x1 - s.x0).toInt()}×${(s.y1 - s.y0).toInt()}")
         toast("已导入 #${index + 1} ${s.name}")
     }
 
@@ -3284,7 +3347,7 @@ private fun startSelection() {
         clearMarks()
         refreshChips()
         autoSaveSlot()
-        setStatus("框已保存 ${(box[2] - box[0]).toInt()}×${(box[3] - box[1]).toInt()}，下一步选确认按钮")
+        setStatus("框 ${(box[2] - box[0]).toInt()}×${(box[3] - box[1]).toInt()}·选确认点")
         startConfirmPointPhase()
     }
 
@@ -3310,7 +3373,7 @@ private fun startSelection() {
                     // 点过重选再跳过 = 明确不要这个点位了，旧坐标作废，配置存成「无确认按钮」
                     prefs.hasConfirmPoint = false
                     autoSaveSlot()
-                    setStatus("已清除确认按钮，本配置按无确认保存")
+                    setStatus("无确认点·已存")
                 } else {
                     autoSaveSlot()
                     setStatus(if (had) "沿用原确认点" else "未设置确认按钮")
@@ -3481,7 +3544,7 @@ private fun startSelection() {
                 if (reset) {
                     prefs.hasSideProbe = false
                     autoSaveSlot()
-                    setStatus("已清除执子图标，本配置按无执子图标保存")
+                    setStatus("无执子图标·已存")
                 } else {
                     autoSaveSlot()
                     setStatus(if (had) "沿用原执子图标坐标" else "已跳过棋色识别")
@@ -3565,7 +3628,7 @@ private fun startSelection() {
         if (sideCandidateCount < SIDE_CONFIRM_FRAMES) return
         sideCandidateCount = 0
         applySideSwitch(s)
-        postStatus("棋色已切换为${if (s == C.BLACK) "执黑" else "执白"}，重新识别中")
+        postStatus("已切${if (s == C.BLACK) "执黑" else "执白"}·重新识别")
     }
 
     /**
@@ -3591,9 +3654,9 @@ private fun startSelection() {
             refreshChips()
             refreshMarkers()
             when {
-                killTurbo -> setStatus("已切执黑 · 自动关 turbo")
-                closedCountTurbo -> setStatus("已换色 · 子数触发的 turbo 已自动关")
-                s == C.WHITE -> setStatus("已切执白 · 计数正常后自动开 turbo")
+                killTurbo -> setStatus("执黑·关 turbo")
+                closedCountTurbo -> setStatus("换色·turbo 已关")
+                s == C.WHITE -> setStatus("执白·正常后开 turbo")
             }
         }
     }
@@ -3643,9 +3706,14 @@ private fun startSelection() {
         lastTotalSeen = total
 
         var newRound = false
+        /** 这一帧比上一帧正常局面少了几颗（新局判定的依据，写日志用） */
+        var backOff = 0
         if (!countAnomaly) {
             val lastN = lastNormalTotal
-            if (lastN >= 0 && lastN - total >= NEW_GAME_BACK_OFF) newRound = true
+            if (lastN >= 0 && lastN - total >= NEW_GAME_BACK_OFF) {
+                newRound = true
+                backOff = lastN - total
+            }
             lastNormalTotal = total
         }
         val oldRound = prev >= 6 && total <= 2
@@ -3662,18 +3730,25 @@ private fun startSelection() {
             lastNormalTotal = total
             refreshChips()
             when {
-                killed -> setStatus("新对局 · turbo 已自动关")
-                closedCountTurbo -> setStatus("新开一局 · 子数触发的 turbo 已自动关")
+                killed -> {
+                    AssistLog.event("turbo", "新局 自动关（新局关 turbo 开关） 退回${backOff}子")
+                    setStatus("新局·turbo 已关")
+                }
+                closedCountTurbo -> {
+                    AssistLog.event("turbo", "新局 关（子数触发的 turbo） 退回${backOff}子")
+                    setStatus("新局·turbo 已关")
+                }
             }
             // ⑤ 执白新对局振动：只在「新局」这一次判定里响，对局中不会反复触发
             if (prefs.vibNewGameOn && prefs.myColor == C.WHITE.toInt() && vibeAllowed()) {
-                fireVibe()
+                fireVibe("执白新局")
             }
         } else if (oldRound) {
             // 老口径命中：只处理「子数触发」那种 turbo
             if (newGame()) {
+                AssistLog.event("turbo", "新局 关（上一次${prev}子→现在${total}子）")
                 refreshChips()
-                setStatus("新开一局 · 子数触发的 turbo 已自动关")
+                setStatus("新局·turbo 已关")
             }
         }
 
@@ -3690,6 +3765,11 @@ private fun startSelection() {
         prefs.turboOn = true
         turboAutoByCount = byCount
         autoTurboDone = true
+        AssistLog.event(
+            "turbo", "自动开 因=" + (if (bySide) "执白" else "子数${total}>${prefs.autoTurboCountValue}") +
+                " 子=$total 线程${prefs.turboThreads} 思考${prefs.turboThinkMs}ms 深度" +
+                (if (prefs.turboDepth > 0) prefs.turboDepth.toString() else "自动")
+        )
         refreshChips()
         setStatus(
             "已自动开 turbo（${if (bySide) "执白" else "子数 $total"} · 线程 ${prefs.turboThreads} · " +
@@ -3724,12 +3804,16 @@ private fun startSelection() {
      * "一次触发只响一次"由各条件的 fired 标记保证；多条同时成立都走这个入口，
      * 靠 3 秒冷却合并成一次，不会连响。
      */
-    private fun fireVibe() {
+    private fun fireVibe(why: String) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastVibeAt < VIBE_COOLDOWN_MS) return
+        if (now - lastVibeAt < VIBE_COOLDOWN_MS) {
+            AssistLog.event("振动", "因=$why 跳过（${VIBE_COOLDOWN_MS / 1000}s 冷却内已响过）")
+            return
+        }
         lastVibeAt = now
         ensureVibrator()
         val v = vib ?: return
+        AssistLog.event("振动", "因=$why")
         try {
             val pattern = longArrayOf(0, 800, 1000, 800)
             if (Build.VERSION.SDK_INT >= 26) {
@@ -3778,6 +3862,8 @@ private fun startSelection() {
         }
         val myTurn = isMyTurn(res, prefs.myColor.toByte())
         var hit = false
+        /** 命中的是哪一条（多条同时成立时取最后一个，日志里看得懂就行） */
+        var why = ""
 
         // ① 状态 N 秒无变化：每满一个 N 秒就响一次（120 秒无变化响两次，不是只响一次）。
         // 计数异常时整个「异常」算同一个状态；计数正常时按盘面逐格比。
@@ -3793,6 +3879,7 @@ private fun startSelection() {
                 // 落后超过一整个周期（比如界面被系统冻住很久）就重新对齐，不补响一串
                 if (now - vibStateSince >= period) vibStateSince = now
                 hit = true
+                why = "静置${prefs.vibIdleSec}s"
             }
             if (vibStateSince == 0L) vibStateSince = now
         } else {
@@ -3807,6 +3894,7 @@ private fun startSelection() {
             } else if (!anomaly && !vibCountFired) {
                 vibCountFired = true
                 hit = true
+                why = "子数${total}>${prefs.vibCountValue}"
             }
         } else {
             vibCountFired = false
@@ -3850,6 +3938,7 @@ private fun startSelection() {
                     if (vibSlowStreak >= prefs.vibSlowTimes && !vibSlowFired) {
                         vibSlowFired = true
                         hit = true
+                        why = "对方慢${vibSlowStreak}×${prefs.vibSlowSec}s"
                     }
                 }
             }
@@ -3876,6 +3965,7 @@ private fun startSelection() {
                     if (r != mid || c != mid) {
                         vibFirstFired = true
                         hit = true
+                        why = "首手${r + 1},${c + 1}不在天元"
                     }
                 }
             }
@@ -3884,13 +3974,13 @@ private fun startSelection() {
         }
 
         // ⑤ 执白新对局的振动在 applyAutoTurbo 的新局分支里发，这里不参与
-        if (hit) fireVibe()
+        if (hit) fireVibe(if (why.isEmpty()) "未标原因" else why + " 子=$total")
     }
 
     /** 一次性判定棋色（拉框流程里点完图标确认时用） */
     private fun detectSideAt(x: Float, y: Float) {
         if (projection == null) {
-            setStatus("录屏未就绪，无法判定棋色")
+            setStatus("未就绪·无法判色")
             return
         }
         setStatus("正在判定棋色…")
@@ -3898,13 +3988,13 @@ private fun startSelection() {
         grabFrameOnce { frame ->
             probing = false
             if (frame == null) {
-                setStatus("取帧失败，未判定棋色")
+                setStatus("取帧失败·未判色")
                 return@grabFrameOnce
             }
             try {
                 val side = sideFromFrame(frame, x, y)
                 if (side == null) {
-                    setStatus("判定失败：图标点太靠屏幕边缘")
+                    setStatus("判定失败·太靠边")
                     return@grabFrameOnce
                 }
                 prefs.myColor = side.toInt()
@@ -3991,7 +4081,69 @@ private fun startSelection() {
 
     private fun setStatus(text: String) {
         updateStatus(text)
-        statusView?.text = text
+        if (statusView == null) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { applyStatusText(text) }
+            return
+        }
+        applyStatusText(text)
+    }
+
+    private fun applyStatusText(text: String) {
+        val tv = statusView ?: return
+        if (tv.text.toString() != text) tv.text = text
+        // 行数可能变了（两行 ↔ 一行），排完这一帧再校准高度
+        tv.post { syncOverlayHeight() }
+    }
+
+    /**
+     * 悬浮窗高度自己算、自己设，不再交给 WRAP_CONTENT 让系统去猜。
+     *
+     * 之前偶尔卡高度的原因：窗口是 WRAP_CONTENT，内容变矮时要把窗口 frame 缩回去，
+     * 这一步由 WindowManager 的 relayout 决定——只要它认为「这次布局和上次一样」就直接跳过，
+     * 于是内容已经矮了、窗口还留着两行的高度，下次再涨上去又正常。
+     * 所以是「偶尔」，跟 CPU 忙不忙、有没有别的进程抢资源都没关系。
+     *
+     * 现在改成显式给窗口一个像素高度：每次状态行文字变化（还有折叠/展开、录制按钮显隐）
+     * 都重新量一遍 —— 先按宽度量状态行真实需要的高度并钉住，再量整块面板，
+     * 把量出来的高度直接写进 WindowManager.LayoutParams.height。
+     * 高度值真的变了就一定会触发窗口 resize，不再依赖 relayout 的判断。
+     */
+    private fun syncOverlayHeight() {
+        val tv = statusView ?: return
+        val p = panelView ?: return
+        val panelW = p.width
+        if (panelW <= 0) return
+
+        // 第一步：状态行钉到它真正需要的高度（maxLines=2 的约束照旧生效）
+        val tvW = if (tv.width > 0) tv.width
+        else (panelW - p.paddingLeft - p.paddingRight).coerceAtLeast(dp(64))
+        if (tvW <= 0) return
+        tv.measure(
+            View.MeasureSpec.makeMeasureSpec(tvW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val tvH = tv.measuredHeight
+        val tlp = tv.layoutParams as? LinearLayout.LayoutParams
+        if (tlp != null && tvH > 0 && tlp.height != tvH) {
+            tlp.height = tvH
+            tv.layoutParams = tlp
+        }
+
+        // 第二步：整块面板量一遍，把窗口高度直接设成这个像素值
+        p.measure(
+            View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val h = p.measuredHeight
+        if (h <= 0) return
+        val wp = p.layoutParams as? WindowManager.LayoutParams ?: return
+        if (wp.height == h) return
+        wp.height = h
+        try {
+            wm.updateViewLayout(p, wp)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun postStatus(text: String) {
